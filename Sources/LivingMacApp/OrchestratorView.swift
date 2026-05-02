@@ -1,0 +1,196 @@
+// Three-pane orchestrator shell. Mint accent on dark, monospace UI.
+
+import SwiftUI
+import LivingMacCore
+
+struct Theme {
+    static let bg = Color(red: 0.07, green: 0.08, blue: 0.09)
+    static let panel = Color(red: 0.10, green: 0.11, blue: 0.13)
+    static let panelAlt = Color(red: 0.13, green: 0.14, blue: 0.16)
+    static let border = Color.white.opacity(0.08)
+    static let text = Color(red: 0.86, green: 0.89, blue: 0.91)
+    static let textDim = Color(red: 0.55, green: 0.59, blue: 0.62)
+    static let mint = Color(red: 0.43, green: 0.91, blue: 0.72)  // #6ee7b7
+    static let red = Color(red: 0.95, green: 0.42, blue: 0.42)
+    static let blue = Color(red: 0.50, green: 0.74, blue: 0.95)
+    static let purple = Color(red: 0.74, green: 0.62, blue: 0.95)
+    static let mono = Font.system(.body, design: .monospaced)
+    static let monoSm = Font.system(.caption, design: .monospaced)
+}
+
+struct OrchestratorView: View {
+    @EnvironmentObject var store: AppStore
+
+    var body: some View {
+        HStack(spacing: 0) {
+            SidebarView()
+                .frame(width: 220)
+                .background(Theme.panel)
+
+            Divider().background(Theme.border)
+
+            TaskListPane()
+                .frame(maxWidth: .infinity)
+                .background(Theme.bg)
+
+            if !store.rightPaneCollapsed {
+                Divider().background(Theme.border)
+                WorktreePane()
+                    .frame(width: 520)
+                    .background(Theme.panel)
+                    .transition(.move(edge: .trailing))
+            }
+        }
+        .background(Theme.bg)
+        .foregroundColor(Theme.text)
+        .font(Theme.mono)
+        .sheet(isPresented: $store.loginPrompt) { LoginPromptView() }
+        .animation(.easeInOut(duration: 0.18), value: store.rightPaneCollapsed)
+    }
+}
+
+struct SidebarView: View {
+    var body: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            HStack(spacing: 8) {
+                Circle().fill(Theme.mint).frame(width: 10, height: 10)
+                Text("living").font(.system(.body, design: .monospaced).bold())
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 16)
+
+            sidebarSection("Workspace", items: [
+                ("Tasks", true),
+                ("Living PRD", false),
+                ("Connections", false)
+            ])
+            sidebarSection("Activity", items: [
+                ("Event log", false),
+                ("Sessions", false)
+            ])
+            sidebarSection("Account", items: [
+                ("Settings", false)
+            ])
+            Spacer()
+        }
+    }
+
+    private func sidebarSection(_ title: String, items: [(String, Bool)]) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(title.uppercased())
+                .font(Theme.monoSm)
+                .foregroundColor(Theme.textDim)
+                .padding(.horizontal, 16)
+            ForEach(items, id: \.0) { name, active in
+                HStack {
+                    Text(name)
+                        .foregroundColor(active ? Theme.mint : Theme.text)
+                    Spacer()
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 4)
+                .background(active ? Theme.panelAlt : Color.clear)
+            }
+        }
+    }
+}
+
+struct TaskListPane: View {
+    @EnvironmentObject var store: AppStore
+    @FocusState private var filterFocused: Bool
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 12) {
+                TextField("filter tasks…", text: $store.filter)
+                    .textFieldStyle(.plain)
+                    .font(Theme.mono)
+                    .padding(8)
+                    .background(Theme.panel)
+                    .focused($filterFocused)
+                Button(action: { store.startNewTask() }) {
+                    Label("new task", systemImage: "plus")
+                        .font(Theme.monoSm)
+                }
+                .buttonStyle(.plain)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(Theme.mint.opacity(0.18))
+                .foregroundColor(Theme.mint)
+                .cornerRadius(4)
+            }
+            .padding(12)
+
+            NewTaskComposer()
+
+            ScrollView {
+                LazyVStack(spacing: 0) {
+                    ForEach(store.visibleTasks) { task in
+                        TaskRow(task: task, selected: store.selectedTaskId == task.id)
+                            .onTapGesture { store.selectedTaskId = task.id }
+                    }
+                }
+            }
+        }
+        .onChange(of: store.focusFilterRequest) { _ in filterFocused = true }
+    }
+}
+
+struct TaskRow: View {
+    let task: LivingTask
+    let selected: Bool
+
+    var statusColor: Color {
+        switch task.status {
+        case .running, .spawning: return Theme.blue
+        case .done: return Theme.mint
+        case .failed: return Theme.red
+        case .queued: return Theme.textDim
+        case .cancelled: return Theme.textDim
+        }
+    }
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Circle().fill(statusColor).frame(width: 8, height: 8)
+            Text(String(task.id.prefix(8)))
+                .foregroundColor(Theme.textDim)
+            Text(task.name)
+                .lineLimit(1)
+            Spacer()
+            Text(task.runtime.rawValue)
+                .font(Theme.monoSm)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(Theme.panelAlt)
+                .cornerRadius(3)
+            Text("\(task.fetchCount) fetches")
+                .font(Theme.monoSm)
+                .foregroundColor(Theme.textDim)
+            Text("\(task.elapsedSeconds)s")
+                .font(Theme.monoSm)
+                .foregroundColor(Theme.textDim)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .background(selected ? Theme.panel : Color.clear)
+        .overlay(
+            Rectangle().frame(height: 1).foregroundColor(Theme.border),
+            alignment: .bottom
+        )
+    }
+}
+
+struct LoginPromptView: View {
+    var body: some View {
+        VStack(spacing: 16) {
+            Text("Connect Living to Numen").font(.headline)
+            Text("Open numen.team/auth/living-mac in your browser. After approval you'll be returned here automatically.")
+                .multilineTextAlignment(.center)
+                .foregroundColor(Theme.textDim)
+            Link("Open numen.team", destination: URL(string: "https://numen.team/auth/living-mac")!)
+        }
+        .padding(40)
+        .frame(width: 480, height: 240)
+    }
+}

@@ -18,6 +18,8 @@ final class AppStore: ObservableObject {
     @Published var filter: String = ""
     @Published var focusFilterRequest: UUID = UUID()
     @Published var loginPrompt: Bool = false
+    @Published var runtimes: [AgentRuntime: RuntimeInfo] = [:]
+    @Published var showOnboarding: Bool = false
     @Published var selectedSection: SidebarSection = .tasks
     @Published var currentOrgId: String?
     @Published var orgs: [OrgSummary] = []
@@ -36,6 +38,7 @@ final class AppStore: ObservableObject {
     @Published private(set) var apiBase: String
 
     static let apiBaseUserDefaultsKey = "livingApiBase"
+    static let onboardingDismissedKey = "livingHasOnboarded"
     static let apiBaseDefault = "https://numen.team"
     static let apiBaseLocalhost = "http://localhost:8001"
 
@@ -190,6 +193,14 @@ final class AppStore: ObservableObject {
         // (``mcp-api-key:numen.team``) so users do not re-login after the
         // per-host accounts ship.
         AppStore.migrateLegacyToken(backend: backend)
+
+        // Cache resolved CLI paths once at startup so .app-bundle launches
+        // (which lack the user's shell PATH) can still spawn agents.
+        let detected = RuntimeDetector.detectAll()
+        runtimes = detected
+        let hasOnboarded = UserDefaults.standard.bool(forKey: AppStore.onboardingDismissedKey)
+        let missingSupported = RuntimeDetector.supportedRuntimes.contains { (detected[$0]?.path) == nil }
+        showOnboarding = !hasOnboarded && missingSupported
 
         if keychain.getToken() == nil {
             loginPrompt = true
@@ -430,10 +441,23 @@ final class AppStore: ObservableObject {
             }
             subscriptions[task.id] = cancellable
             subprocesses[task.id] = sp
-            try sp.start(cwd: wt.path, args: [task.description], extraEnv: [
-                "LIVING_MCP_URL": "\(numen.baseURL.absoluteString)/mcp",
-                "LIVING_MCP_TOKEN": keychain.getToken() ?? ""
-            ])
+            let resolved = runtimes[task.runtime]?.path
+            if resolved == nil {
+                lines[task.id, default: []].append(
+                    TerminalLine(kind: .error,
+                                 text: "\(task.runtime.displayName) CLI not found. Open onboarding to install or rescan.")
+                )
+                return
+            }
+            try sp.start(
+                cwd: wt.path,
+                args: [task.description],
+                extraEnv: [
+                    "LIVING_MCP_URL": "\(numen.baseURL.absoluteString)/mcp",
+                    "LIVING_MCP_TOKEN": keychain.getToken() ?? ""
+                ],
+                executablePath: resolved
+            )
             queue.enqueue(LivingEvent(taskId: task.id, kind: .sessionStart))
             Task { await queue.flush() }
         } catch {
@@ -451,6 +475,21 @@ final class AppStore: ObservableObject {
     /// View layer uses this to render auth state per environment.
     var hasTokenForCurrentEnv: Bool {
         keychain.getToken() != nil
+    }
+
+    func reScanRuntimes() {
+        runtimes = RuntimeDetector.detectAll()
+    }
+
+    func dismissOnboarding() {
+        UserDefaults.standard.set(true, forKey: AppStore.onboardingDismissedKey)
+        showOnboarding = false
+    }
+
+    /// Re-open onboarding from the menu even after first-launch dismissal.
+    func openOnboarding() {
+        runtimes = RuntimeDetector.detectAll()
+        showOnboarding = true
     }
 
     var visibleTasks: [LivingTask] {

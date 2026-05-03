@@ -51,6 +51,7 @@ struct OrchestratorView: View {
         .foregroundColor(Theme.text)
         .font(Theme.mono)
         .sheet(isPresented: $store.loginPrompt) { LoginPromptView() }
+        .sheet(isPresented: $store.showOnboarding) { OnboardingView() }
         .animation(.easeInOut(duration: 0.18), value: store.rightPaneCollapsed)
     }
 }

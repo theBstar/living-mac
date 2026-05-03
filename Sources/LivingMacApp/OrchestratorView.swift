@@ -214,15 +214,35 @@ struct TaskRow: View {
 }
 
 struct LoginPromptView: View {
+    @EnvironmentObject var store: AppStore
+
+    private var loginURL: URL? { AppStore.loginURL(for: store.apiBase) }
+    private var hostLabel: String { URL(string: store.apiBase)?.host ?? store.apiBase }
+
     var body: some View {
         VStack(spacing: 16) {
             Text("Connect Living to Numen").font(.headline)
-            Text("Open numen.team/auth/living-mac in your browser. After approval you'll be returned here automatically.")
-                .multilineTextAlignment(.center)
+            Text("Open ")
                 .foregroundColor(Theme.textDim)
-            Link("Open numen.team", destination: URL(string: "https://numen.team/auth/living-mac")!)
+            + Text(hostLabel)
+                .foregroundColor(Theme.mint)
+                .font(.system(.body, design: .monospaced))
+            + Text(" in your browser to grant access. After approval you will be returned here automatically.")
+                .foregroundColor(Theme.textDim)
+            if let url = loginURL {
+                Link("Open \(hostLabel)", destination: url)
+                    .font(.system(.body, design: .monospaced))
+            } else {
+                Text("Invalid API base in Settings (\u{2318},).")
+                    .foregroundColor(Theme.red)
+                    .font(Theme.monoSm)
+            }
+            Text("Tip: switch environment with \u{2318}, before logging in.")
+                .font(Theme.monoSm)
+                .foregroundColor(Theme.textDim)
         }
         .padding(40)
-        .frame(width: 480, height: 240)
+        .frame(width: 520, height: 260)
+        .multilineTextAlignment(.center)
     }
 }

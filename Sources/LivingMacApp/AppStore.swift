@@ -41,6 +41,24 @@ final class AppStore: ObservableObject {
         return apiBaseDefault
     }
 
+    /// Keychain account suffixed with the API host so cloud and localhost
+    /// have independent token slots. Switching environments from the Settings
+    /// UI does not trample tokens for the other side.
+    static func keychainAccount(for apiBase: String) -> String {
+        let host = URL(string: apiBase)?.host ?? "default"
+        let port = URL(string: apiBase)?.port.map { ":\($0)" } ?? ""
+        return "mcp-api-key:\(host)\(port)"
+    }
+
+    /// Build the SSO start URL for the currently-selected API base.
+    /// The backend redirects to ``living://auth/callback?token=...`` after
+    /// approval, which the URL scheme handler picks up and routes to
+    /// ``KeychainAuth.handleCallbackURL``.
+    static func loginURL(for apiBase: String) -> URL? {
+        let trimmed = apiBase.hasSuffix("/") ? String(apiBase.dropLast()) : apiBase
+        return URL(string: "\(trimmed)/api/living/auth/mac")
+    }
+
     enum RightPaneTab: String, CaseIterable, Identifiable {
         case terminal, context, files, diff
         var id: String { rawValue }
@@ -54,7 +72,8 @@ final class AppStore: ObservableObject {
         case dispatching
     }
 
-    private let keychain: KeychainAuth
+    private let keychainBackend: KeychainBackend
+    private var keychain: KeychainAuth
     private var numen: NumenClient
     private var queue: EventQueue
     private let livingDir: URL
@@ -69,10 +88,14 @@ final class AppStore: ObservableObject {
         #else
         backend = InMemoryKeychainBackend()
         #endif
-        self.keychain = KeychainAuth(backend: backend)
+        self.keychainBackend = backend
 
         let initial = AppStore.resolveInitialApiBase()
         self.apiBase = initial
+        self.keychain = KeychainAuth(
+            account: AppStore.keychainAccount(for: initial),
+            backend: backend
+        )
         self.numen = NumenClient(
             baseURL: URL(string: initial) ?? URL(string: AppStore.apiBaseDefault)!,
             tokenProvider: keychain
@@ -93,17 +116,39 @@ final class AppStore: ObservableObject {
 
         try? worktreeManager.reconcile()
 
+        // One-time migration: pre-PR-2 builds stored a single token under
+        // the legacy ``mcp-api-key`` account. Move it to the cloud slot
+        // (``mcp-api-key:numen.team``) so users do not re-login after the
+        // per-host accounts ship.
+        AppStore.migrateLegacyToken(backend: backend)
+
         if keychain.getToken() == nil {
             loginPrompt = true
         }
     }
 
-    /// Switch the API target. Persists to UserDefaults, rebuilds NumenClient
-    /// and EventQueue (the queue's on-disk JSONL state survives), and refreshes
-    /// task list against the new endpoint. Already-running agent subprocesses
-    /// keep their original MCP URL — they were spawned with it baked into env,
-    /// and yanking the rug mid-run is worse than letting them finish on the
-    /// old endpoint.
+    private static func migrateLegacyToken(backend: KeychainBackend) {
+        let legacyService = KeychainAuth.defaultService
+        let legacyAccount = KeychainAuth.defaultAccount
+        let cloudAccount = AppStore.keychainAccount(for: AppStore.apiBaseDefault)
+        guard let legacyToken = backend.get(service: legacyService, account: legacyAccount),
+              !legacyToken.isEmpty else {
+            return
+        }
+        if backend.get(service: legacyService, account: cloudAccount) == nil {
+            try? backend.set(service: legacyService, account: cloudAccount, value: legacyToken)
+        }
+        try? backend.delete(service: legacyService, account: legacyAccount)
+    }
+
+    /// Switch the API target. Persists to UserDefaults, rebuilds KeychainAuth
+    /// (so the per-host token slot is loaded), NumenClient, and EventQueue,
+    /// then refreshes against the new endpoint. If the new endpoint has no
+    /// stored token, surface the login prompt.
+    ///
+    /// Already-running agent subprocesses keep their original MCP URL +
+    /// token — they were spawned with both baked into env, and yanking
+    /// the rug mid-run is worse than letting them finish on the old endpoint.
     func setApiBase(_ raw: String) {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let url = URL(string: trimmed),
@@ -114,8 +159,13 @@ final class AppStore: ObservableObject {
         }
         UserDefaults.standard.set(trimmed, forKey: AppStore.apiBaseUserDefaultsKey)
         apiBase = trimmed
+        keychain = KeychainAuth(
+            account: AppStore.keychainAccount(for: trimmed),
+            backend: keychainBackend
+        )
         numen = NumenClient(baseURL: url, tokenProvider: keychain)
         queue = EventQueue(storeURL: livingDir.appendingPathComponent("events.jsonl"), sink: numen)
+        loginPrompt = (keychain.getToken() == nil)
         Task { await refreshTasks() }
     }
 
@@ -211,6 +261,12 @@ final class AppStore: ObservableObject {
         try? subprocesses[taskId]?.sendIntervention(text)
         queue.enqueue(LivingEvent(taskId: taskId, kind: .agentIntervention, payload: ["text": AnyCodable(text)]))
         Task { await queue.flush() }
+    }
+
+    /// True when the current API base has a stored token in Keychain.
+    /// View layer uses this to render auth state per environment.
+    var hasTokenForCurrentEnv: Bool {
+        keychain.getToken() != nil
     }
 
     var visibleTasks: [LivingTask] {

@@ -53,8 +53,15 @@ public final class SystemAgentRuntimeLauncher: AgentRuntimeLauncher {
         onExit: @escaping (AgentRuntimeStatus) -> Void
     ) throws -> AgentHandle {
         let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-        p.arguments = [executable] + args
+        if executable.hasPrefix("/") {
+            // Absolute path: invoke directly so we don't depend on the GUI
+            // app's PATH (which doesn't include shell-modified entries).
+            p.executableURL = URL(fileURLWithPath: executable)
+            p.arguments = args
+        } else {
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+            p.arguments = [executable] + args
+        }
         p.currentDirectoryURL = URL(fileURLWithPath: cwd)
         p.environment = env
 
@@ -172,9 +179,11 @@ public final class AgentSubprocess: @unchecked Sendable {
         self.launcher = launcher
     }
 
-    /// Spawns the agent. Args are passed through unchanged (typical use:
-    /// description as a free-form arg).
-    public func start(cwd: String, args: [String], extraEnv: [String: String] = [:]) throws {
+    /// Spawns the agent. Args are passed through unchanged. If
+    /// `executablePath` is supplied (recommended in production) we use the
+    /// resolved absolute path; otherwise we fall back to PATH lookup via
+    /// /usr/bin/env, which only works in `swift run` shells.
+    public func start(cwd: String, args: [String], extraEnv: [String: String] = [:], executablePath: String? = nil) throws {
         var env = ProcessInfo.processInfo.environment
         for (k, v) in extraEnv { env[k] = v }
 
@@ -185,8 +194,9 @@ public final class AgentSubprocess: @unchecked Sendable {
             self?.status = s
         }
 
+        let exec = executablePath ?? runtime.binaryName
         let h = try launcher.launch(
-            executable: runtime.binaryName,
+            executable: exec,
             args: args,
             cwd: cwd,
             env: env,

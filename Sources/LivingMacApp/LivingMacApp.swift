@@ -29,6 +29,8 @@ struct LivingMacApp: App {
                     .keyboardShortcut("\\", modifiers: [.command])
                 Button("Focus Filter") { store.focusFilterRequest = UUID() }
                     .keyboardShortcut("/", modifiers: [])
+                Divider()
+                Button("Show Onboarding") { store.openOnboarding() }
             }
         }
 

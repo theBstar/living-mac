@@ -33,8 +33,14 @@ struct OrchestratorView: View {
                 .frame(maxWidth: .infinity)
                 .background(Theme.bg)
 
-            if !store.rightPaneCollapsed {
-                Divider().background(Theme.border)
+            Divider().background(Theme.border)
+
+            if store.rightPaneCollapsed {
+                CollapsedWorktreeStrip()
+                    .frame(width: 32)
+                    .background(Theme.panel)
+                    .transition(.move(edge: .trailing))
+            } else {
                 WorktreePane()
                     .frame(width: 520)
                     .background(Theme.panel)
@@ -46,6 +52,32 @@ struct OrchestratorView: View {
         .font(Theme.mono)
         .sheet(isPresented: $store.loginPrompt) { LoginPromptView() }
         .animation(.easeInOut(duration: 0.18), value: store.rightPaneCollapsed)
+    }
+}
+
+/// Thin strip shown on the right edge when the worktree pane is collapsed.
+/// Click anywhere on the strip to expand. ⌘\ also still toggles.
+struct CollapsedWorktreeStrip: View {
+    @EnvironmentObject var store: AppStore
+    @State private var hovering: Bool = false
+
+    var body: some View {
+        Button(action: { store.rightPaneCollapsed = false }) {
+            VStack(spacing: 8) {
+                Spacer()
+                Text("⟨ worktree")
+                    .font(Theme.monoSm)
+                    .foregroundColor(hovering ? Theme.mint : Theme.textDim)
+                    .rotationEffect(.degrees(-90))
+                    .fixedSize()
+                Spacer()
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+        .help("Expand worktree pane (⌘\\)")
     }
 }
 
@@ -182,15 +214,42 @@ struct TaskRow: View {
 }
 
 struct LoginPromptView: View {
+    @EnvironmentObject var store: AppStore
+
+    private var loginURL: URL? { AppStore.loginURL(for: store.apiBase) }
+    private var hostLabel: String {
+        let fb = AppStore.frontendBase(for: store.apiBase)
+        guard let comps = URLComponents(string: fb), let host = comps.host else {
+            return fb
+        }
+        if let port = comps.port { return "\(host):\(port)" }
+        return host
+    }
+
     var body: some View {
         VStack(spacing: 16) {
             Text("Connect Living to Numen").font(.headline)
-            Text("Open numen.team/auth/living-mac in your browser. After approval you'll be returned here automatically.")
-                .multilineTextAlignment(.center)
+            Text("Open ")
                 .foregroundColor(Theme.textDim)
-            Link("Open numen.team", destination: URL(string: "https://numen.team/auth/living-mac")!)
+            + Text(hostLabel)
+                .foregroundColor(Theme.mint)
+                .font(.system(.body, design: .monospaced))
+            + Text(" in your browser to grant access. After approval you will be returned here automatically.")
+                .foregroundColor(Theme.textDim)
+            if let url = loginURL {
+                Link("Open \(hostLabel)", destination: url)
+                    .font(.system(.body, design: .monospaced))
+            } else {
+                Text("Invalid API base in Settings (\u{2318},).")
+                    .foregroundColor(Theme.red)
+                    .font(Theme.monoSm)
+            }
+            Text("Tip: switch environment with \u{2318}, before logging in.")
+                .font(Theme.monoSm)
+                .foregroundColor(Theme.textDim)
         }
         .padding(40)
-        .frame(width: 480, height: 240)
+        .frame(width: 520, height: 260)
+        .multilineTextAlignment(.center)
     }
 }

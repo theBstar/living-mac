@@ -18,6 +18,72 @@ final class AppStore: ObservableObject {
     @Published var filter: String = ""
     @Published var focusFilterRequest: UUID = UUID()
     @Published var loginPrompt: Bool = false
+    @Published private(set) var apiBase: String
+
+    static let apiBaseUserDefaultsKey = "livingApiBase"
+    static let apiBaseDefault = "https://numen.team"
+    static let apiBaseLocalhost = "http://localhost:8001"
+
+    /// Resolution order, most-specific first:
+    /// 1. UserDefaults (set via Settings UI, persists across launches)
+    /// 2. ``LIVING_API_BASE`` env var (legacy ``swift run`` path; not
+    ///    inherited by .app bundles launched via ``open``)
+    /// 3. Production default
+    static func resolveInitialApiBase() -> String {
+        if let stored = UserDefaults.standard.string(forKey: apiBaseUserDefaultsKey),
+           !stored.isEmpty {
+            return stored
+        }
+        if let env = ProcessInfo.processInfo.environment["LIVING_API_BASE"],
+           !env.isEmpty {
+            return env
+        }
+        return apiBaseDefault
+    }
+
+    /// Keychain account suffixed with the API host so cloud and localhost
+    /// have independent token slots. Switching environments from the Settings
+    /// UI does not trample tokens for the other side.
+    static func keychainAccount(for apiBase: String) -> String {
+        let host = URL(string: apiBase)?.host ?? "default"
+        let port = URL(string: apiBase)?.port.map { ":\($0)" } ?? ""
+        return "mcp-api-key:\(host)\(port)"
+    }
+
+    /// Frontend base URL for the SSO flow. The backend\'s
+    /// ``/api/living/auth/mac`` endpoint requires an authenticated user, so
+    /// we route the browser through the Numen frontend page at
+    /// ``/auth/living-mac`` instead. That page is wrapped by ``AuthGuard``,
+    /// which handles login if needed, then calls the API and bridges to the
+    /// ``living://`` URL scheme.
+    ///
+    /// Resolution: explicit ``UserDefaults["livingFrontendBase"]`` override,
+    /// else swap the backend port (8001/8000) for the Vite host port (5173)
+    /// when on localhost, else assume frontend shares the API host (true for
+    /// the cloud deployment at numen.team).
+    static let frontendBaseUserDefaultsKey = "livingFrontendBase"
+
+    static func frontendBase(for apiBase: String) -> String {
+        if let stored = UserDefaults.standard.string(forKey: frontendBaseUserDefaultsKey),
+           !stored.isEmpty {
+            return stored
+        }
+        guard var components = URLComponents(string: apiBase) else { return apiBase }
+        if let port = components.port, port == 8001 || port == 8000 {
+            components.port = 5173
+            return components.string ?? apiBase
+        }
+        return apiBase
+    }
+
+    /// Browser URL the user opens to log in to the Mac app. Hits the Numen
+    /// frontend\'s ``/auth/living-mac`` page, which after authentication
+    /// redirects via the ``living://auth/callback?token=...`` scheme.
+    static func loginURL(for apiBase: String) -> URL? {
+        let fb = frontendBase(for: apiBase)
+        let trimmed = fb.hasSuffix("/") ? String(fb.dropLast()) : fb
+        return URL(string: "\(trimmed)/auth/living-mac")
+    }
 
     enum RightPaneTab: String, CaseIterable, Identifiable {
         case terminal, context, files, diff
@@ -32,9 +98,11 @@ final class AppStore: ObservableObject {
         case dispatching
     }
 
-    private let keychain: KeychainAuth
-    private let numen: NumenClient
-    private let queue: EventQueue
+    private let keychainBackend: KeychainBackend
+    private var keychain: KeychainAuth
+    private var numen: NumenClient
+    private var queue: EventQueue
+    private let livingDir: URL
     private let worktreeManager: WorktreeManager
     private var subprocesses: [String: AgentSubprocess] = [:]
     private var subscriptions: [String: AnyCancellable] = [:]
@@ -46,14 +114,22 @@ final class AppStore: ObservableObject {
         #else
         backend = InMemoryKeychainBackend()
         #endif
-        self.keychain = KeychainAuth(backend: backend)
+        self.keychainBackend = backend
+
+        let initial = AppStore.resolveInitialApiBase()
+        self.apiBase = initial
+        self.keychain = KeychainAuth(
+            account: AppStore.keychainAccount(for: initial),
+            backend: backend
+        )
         self.numen = NumenClient(
-            baseURL: URL(string: ProcessInfo.processInfo.environment["LIVING_API_BASE"] ?? "https://numen.team")!,
+            baseURL: URL(string: initial) ?? URL(string: AppStore.apiBaseDefault)!,
             tokenProvider: keychain
         )
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
         let livingDir = support.appendingPathComponent("Living", isDirectory: true)
         try? FileManager.default.createDirectory(at: livingDir, withIntermediateDirectories: true)
+        self.livingDir = livingDir
         self.queue = EventQueue(storeURL: livingDir.appendingPathComponent("events.jsonl"), sink: numen)
 
         let home = FileManager.default.homeDirectoryForCurrentUser
@@ -66,9 +142,57 @@ final class AppStore: ObservableObject {
 
         try? worktreeManager.reconcile()
 
+        // One-time migration: pre-PR-2 builds stored a single token under
+        // the legacy ``mcp-api-key`` account. Move it to the cloud slot
+        // (``mcp-api-key:numen.team``) so users do not re-login after the
+        // per-host accounts ship.
+        AppStore.migrateLegacyToken(backend: backend)
+
         if keychain.getToken() == nil {
             loginPrompt = true
         }
+    }
+
+    private static func migrateLegacyToken(backend: KeychainBackend) {
+        let legacyService = KeychainAuth.defaultService
+        let legacyAccount = KeychainAuth.defaultAccount
+        let cloudAccount = AppStore.keychainAccount(for: AppStore.apiBaseDefault)
+        guard let legacyToken = backend.get(service: legacyService, account: legacyAccount),
+              !legacyToken.isEmpty else {
+            return
+        }
+        if backend.get(service: legacyService, account: cloudAccount) == nil {
+            try? backend.set(service: legacyService, account: cloudAccount, value: legacyToken)
+        }
+        try? backend.delete(service: legacyService, account: legacyAccount)
+    }
+
+    /// Switch the API target. Persists to UserDefaults, rebuilds KeychainAuth
+    /// (so the per-host token slot is loaded), NumenClient, and EventQueue,
+    /// then refreshes against the new endpoint. If the new endpoint has no
+    /// stored token, surface the login prompt.
+    ///
+    /// Already-running agent subprocesses keep their original MCP URL +
+    /// token — they were spawned with both baked into env, and yanking
+    /// the rug mid-run is worse than letting them finish on the old endpoint.
+    func setApiBase(_ raw: String) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: trimmed),
+              let scheme = url.scheme?.lowercased(),
+              (scheme == "http" || scheme == "https"),
+              url.host != nil else {
+            return
+        }
+        UserDefaults.standard.set(trimmed, forKey: AppStore.apiBaseUserDefaultsKey)
+        apiBase = trimmed
+        keychain = KeychainAuth(
+            account: AppStore.keychainAccount(for: trimmed),
+            backend: keychainBackend
+        )
+        numen = NumenClient(baseURL: url, tokenProvider: keychain)
+        queue = EventQueue(storeURL: livingDir.appendingPathComponent("events.jsonl"), sink: numen)
+        loginPrompt = (keychain.getToken() == nil)
+        Task { await refreshTasks() }
     }
 
     func handleURL(_ url: URL) {
@@ -102,7 +226,6 @@ final class AppStore: ObservableObject {
             let included = Set(preview.docs.map { $0.id })
             newTaskState = .previewing(preview: preview, runtime: runtime, included: included)
         } catch {
-            // Fall back to dispatching without preview.
             await dispatch(name: text, runtime: runtime, includedDocIds: nil)
         }
     }
@@ -121,7 +244,6 @@ final class AppStore: ObservableObject {
             selectedTaskId = task.id
             startSubprocess(for: task)
         } catch {
-            // Best-effort local-only fallback for offline dev.
             let local = LivingTask(
                 id: UUID().uuidString,
                 name: name,
@@ -165,6 +287,12 @@ final class AppStore: ObservableObject {
         try? subprocesses[taskId]?.sendIntervention(text)
         queue.enqueue(LivingEvent(taskId: taskId, kind: .agentIntervention, payload: ["text": AnyCodable(text)]))
         Task { await queue.flush() }
+    }
+
+    /// True when the current API base has a stored token in Keychain.
+    /// View layer uses this to render auth state per environment.
+    var hasTokenForCurrentEnv: Bool {
+        keychain.getToken() != nil
     }
 
     var visibleTasks: [LivingTask] {

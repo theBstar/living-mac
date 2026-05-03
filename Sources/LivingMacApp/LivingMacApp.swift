@@ -10,6 +10,11 @@ import LivingMacCore
 struct LivingMacApp: App {
     @StateObject private var store = AppStore()
 
+    init() {
+        CrashReporter.install()
+    }
+
+
     var body: some Scene {
         WindowGroup("Living") {
             OrchestratorView()

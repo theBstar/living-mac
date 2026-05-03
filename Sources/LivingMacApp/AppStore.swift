@@ -50,6 +50,27 @@ final class AppStore: ObservableObject {
     /// cwd for each task, captured when the agent subprocess starts. Used as
     /// the working directory for `+` shell sessions opened later.
     var taskCwds: [String: URL] = [:]
+
+    @Published var sidebarWidth: CGFloat = AppStore.loadCGFloat(key: AppStore.sidebarWidthKey, default: 240)
+    @Published var rightPaneWidth: CGFloat = AppStore.loadCGFloat(key: AppStore.rightPaneWidthKey, default: 520)
+
+    static let sidebarWidthKey = "livingSidebarWidth"
+    static let rightPaneWidthKey = "livingRightPaneWidth"
+
+    private static func loadCGFloat(key: String, default fallback: CGFloat) -> CGFloat {
+        let v = UserDefaults.standard.double(forKey: key)
+        return v > 0 ? CGFloat(v) : fallback
+    }
+
+    func setSidebarWidth(_ w: CGFloat) {
+        sidebarWidth = w
+        UserDefaults.standard.set(Double(w), forKey: AppStore.sidebarWidthKey)
+    }
+    func setRightPaneWidth(_ w: CGFloat) {
+        rightPaneWidth = w
+        UserDefaults.standard.set(Double(w), forKey: AppStore.rightPaneWidthKey)
+    }
+
     /// Worktree provisioning record per task — surfaces branch + repoRoot
     /// to the task-detail tabs (header, diff base, files).
     @Published var taskWorktrees: [String: Worktree] = [:]

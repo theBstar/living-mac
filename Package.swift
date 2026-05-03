@@ -10,10 +10,15 @@ let package = Package(
         .executable(name: "LivingMac", targets: ["LivingMacApp"]),
         .library(name: "LivingMacCore", targets: ["LivingMacCore"])
     ],
-    dependencies: [],
+    dependencies: [
+        .package(url: "https://github.com/groue/GRDB.swift", from: "6.29.0")
+    ],
     targets: [
         .target(
             name: "LivingMacCore",
+            dependencies: [
+                .product(name: "GRDB", package: "GRDB.swift")
+            ],
             path: "Sources/LivingMacCore"
         ),
         .executableTarget(

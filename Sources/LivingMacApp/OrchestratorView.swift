@@ -24,7 +24,7 @@ struct OrchestratorView: View {
     var body: some View {
         HStack(spacing: 0) {
             SidebarView()
-                .frame(width: 220)
+                .frame(width: 240)
                 .background(Theme.panel)
 
             Divider().background(Theme.border)
@@ -52,6 +52,7 @@ struct OrchestratorView: View {
         .font(Theme.mono)
         .sheet(isPresented: $store.loginPrompt) { LoginPromptView() }
         .sheet(isPresented: $store.showOnboarding) { OnboardingView() }
+        .sheet(isPresented: $store.showAddProject) { AddProjectModal() }
         .animation(.easeInOut(duration: 0.18), value: store.rightPaneCollapsed)
     }
 }
@@ -97,13 +98,16 @@ struct SidebarView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
+        VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 8) {
                 Circle().fill(Theme.mint).frame(width: 10, height: 10)
                 Text("living").font(.system(.body, design: .monospaced).bold())
             }
             .padding(.horizontal, 16)
             .padding(.top, 16)
+
+            ProjectSwitcher()
+                .padding(.horizontal, 12)
 
             ForEach(groups, id: \.0) { title, sections in
                 sidebarGroup(title, sections: sections)
@@ -137,6 +141,67 @@ struct SidebarView: View {
     }
 }
 
+/// Compact project picker that lives at the top of the sidebar. Shows the
+/// current project's name + chevron; click opens a Menu with all known
+/// projects + an "Add Project…" entry.
+struct ProjectSwitcher: View {
+    @EnvironmentObject var store: AppStore
+    @State private var hovering: Bool = false
+
+    var body: some View {
+        Menu {
+            ForEach(store.projects) { project in
+                Button {
+                    Task { await store.selectProject(project.id) }
+                } label: {
+                    HStack {
+                        Text(project.name)
+                        if store.currentProjectId == project.id {
+                            Spacer()
+                            Image(systemName: "checkmark")
+                        }
+                    }
+                }
+            }
+            if !store.projects.isEmpty { Divider() }
+            Button("Add Project…") { store.showAddProject = true }
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: "folder")
+                    .foregroundColor(store.currentProject == nil ? Theme.textDim : Theme.mint)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(store.currentProject?.name ?? "No project")
+                        .foregroundColor(store.currentProject == nil ? Theme.textDim : Theme.text)
+                        .lineLimit(1)
+                    if let p = store.currentProject {
+                        Text(p.path.path)
+                            .font(Theme.monoSm)
+                            .foregroundColor(Theme.textDim)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    } else {
+                        Text("click to add a git repo")
+                            .font(Theme.monoSm)
+                            .foregroundColor(Theme.textDim)
+                    }
+                }
+                Spacer(minLength: 0)
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(Theme.monoSm)
+                    .foregroundColor(Theme.textDim)
+            }
+            .padding(8)
+            .background(hovering ? Theme.panelAlt : Theme.panel)
+            .overlay(RoundedRectangle(cornerRadius: 4).stroke(Theme.border, lineWidth: 1))
+            .cornerRadius(4)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .menuStyle(.borderlessButton)
+        .onHover { hovering = $0 }
+    }
+}
+
 struct TaskListPane: View {
     @EnvironmentObject var store: AppStore
     @FocusState private var filterFocused: Bool
@@ -160,6 +225,8 @@ struct TaskListPane: View {
                 .background(Theme.mint.opacity(0.18))
                 .foregroundColor(Theme.mint)
                 .cornerRadius(4)
+                .disabled(store.currentProject == nil)
+                .opacity(store.currentProject == nil ? 0.5 : 1)
             }
             .padding(12)
 

@@ -1,9 +1,14 @@
 // WorktreeManager: provisions, lists, archives, and reaps git worktrees on disk
-// at ~/wt/<org_id>/<task_id>-<slug>.
+// at <rootDir>/<projectId>/<taskId>-<slug>.
 //
 // Conceptually mirrored from Emdash's `core/workspaces/workspace-lifecycle-service.ts`
 // + `core/git/repository-service.ts`, but Swift-native and pared down to the
 // spike's needs.
+//
+// Lane A: per-call host repo. The manager no longer carries a global
+// `repoRoot`; each `provision(taskId:project:slug:)` call uses
+// `project.path` as the git host. Each Worktree carries its `repoRoot` so
+// later archive/reconcile can run `git worktree remove` against the right repo.
 
 import Foundation
 
@@ -41,22 +46,20 @@ public enum WorktreeError: Error, Equatable {
     case gitFailed(String)
     case alreadyExists(String)
     case notFound(String)
+    case noProject
 }
 
 public struct WorktreeManagerConfig {
-    public var rootDir: URL          // typically ~/wt
-    public var repoRoot: URL         // the host repo where `git worktree add` runs
+    public var rootDir: URL          // typically ~/.living/worktrees
     public var diskCapBytes: UInt64  // default 20 GB
     public var ttlSeconds: TimeInterval
 
     public init(
         rootDir: URL,
-        repoRoot: URL,
         diskCapBytes: UInt64 = 20 * 1024 * 1024 * 1024,
         ttlSeconds: TimeInterval = 7 * 24 * 60 * 60
     ) {
         self.rootDir = rootDir
-        self.repoRoot = repoRoot
         self.diskCapBytes = diskCapBytes
         self.ttlSeconds = ttlSeconds
     }
@@ -86,32 +89,32 @@ public final class WorktreeManager {
         self.now = now
     }
 
-    /// Creates a new worktree at ~/wt/<org_id>/<task_id>-<slug>. Picks a unique
-    /// branch name; if `agent/<slug>` is taken, falls back to `agent/<slug>-2`,
-    /// `agent/<slug>-3`, ...
+    /// Creates a new worktree at `<rootDir>/<projectId>/<taskId>-<slug>`. Picks
+    /// a unique branch name; if `living/<slug>` is taken, falls back to
+    /// `living/<slug>-2`, `living/<slug>-3`, ...
     @discardableResult
-    public func provision(taskId: String, orgId: String, slug: String) throws -> Worktree {
+    public func provision(taskId: String, project: Project, slug: String) throws -> Worktree {
         let used = try currentDiskUsage()
         if used >= config.diskCapBytes {
             throw WorktreeError.diskCapExceeded(usedBytes: used, capBytes: config.diskCapBytes)
         }
 
         let dirName = "\(taskId)-\(slug)"
-        let orgDir = config.rootDir.appendingPathComponent(orgId)
-        let path = orgDir.appendingPathComponent(dirName)
+        let projectDir = config.rootDir.appendingPathComponent(project.id)
+        let path = projectDir.appendingPathComponent(dirName)
 
         if fm.fileExists(atPath: path.path) {
             throw WorktreeError.alreadyExists(path.path)
         }
 
-        try fm.createDirectory(at: orgDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: projectDir, withIntermediateDirectories: true)
 
-        let branch = try pickAvailableBranch(slug: slug)
+        let branch = try pickAvailableBranch(slug: slug, repoRoot: project.path.path)
 
         do {
             _ = try git.run(
                 ["worktree", "add", "-b", branch, path.path],
-                cwd: config.repoRoot.path
+                cwd: project.path.path
             )
         } catch let err as GitError {
             throw WorktreeError.gitFailed(err.stderr)
@@ -120,9 +123,11 @@ public final class WorktreeManager {
         let wt = Worktree(
             id: taskId,
             taskId: taskId,
-            orgId: orgId,
+            projectId: project.id,
+            orgId: "",
             slug: slug,
             path: path.path,
+            repoRoot: project.path.path,
             branch: branch,
             state: .ready,
             createdAt: now()
@@ -131,14 +136,14 @@ public final class WorktreeManager {
         return wt
     }
 
-    private func pickAvailableBranch(slug: String) throws -> String {
-        // Try `agent/<slug>` first, then `agent/<slug>-2`, `-3`, ...
-        let base = "agent/\(slug)"
+    private func pickAvailableBranch(slug: String, repoRoot: String) throws -> String {
+        // Try `living/<slug>` first, then `living/<slug>-2`, `-3`, ...
+        let base = "living/\(slug)"
         var attempt = 1
         while true {
             let candidate = attempt == 1 ? base : "\(base)-\(attempt)"
             do {
-                _ = try git.run(["rev-parse", "--verify", candidate], cwd: config.repoRoot.path)
+                _ = try git.run(["rev-parse", "--verify", candidate], cwd: repoRoot)
                 // Existed; try the next suffix.
                 attempt += 1
                 if attempt > 100 {
@@ -154,8 +159,9 @@ public final class WorktreeManager {
     /// remove`. The directory is also force-removed if git complains.
     public func archive(id: String) throws {
         guard let wt = store.get(id: id) else { throw WorktreeError.notFound(id) }
+        let repoRoot = wt.repoRoot.isEmpty ? nil : wt.repoRoot
         do {
-            _ = try git.run(["worktree", "remove", "--force", wt.path], cwd: config.repoRoot.path)
+            _ = try git.run(["worktree", "remove", "--force", wt.path], cwd: repoRoot)
         } catch {
             // Fall through to filesystem-level cleanup below.
         }
@@ -176,7 +182,8 @@ public final class WorktreeManager {
     /// 1. Any worktree in store with a stale pid (process gone) and state
     ///    `running` is archived.
     /// 2. Any directory on disk under rootDir with no matching store entry is
-    ///    archived (git worktree prune + rm -rf).
+    ///    archived (rm -rf only — git prune needs a repo, which we don't
+    ///    have a single one of anymore).
     /// 3. Any worktree with `state = .archived` and archivedAt older than TTL
     ///    is removed from the store + disk.
     public func reconcile() throws {
@@ -190,17 +197,28 @@ public final class WorktreeManager {
         // 2: orphan dirs
         if fm.fileExists(atPath: config.rootDir.path) {
             let knownPaths = Set(store.all().map { $0.path })
-            let orgs = (try? fm.contentsOfDirectory(atPath: config.rootDir.path)) ?? []
-            for org in orgs {
-                let orgPath = config.rootDir.appendingPathComponent(org)
-                let entries = (try? fm.contentsOfDirectory(atPath: orgPath.path)) ?? []
+            // Group orphans by repo root so we can prune each repo once.
+            var orphansByRepo: [String: [String]] = [:]
+            let projects = (try? fm.contentsOfDirectory(atPath: config.rootDir.path)) ?? []
+            for proj in projects {
+                let projPath = config.rootDir.appendingPathComponent(proj)
+                let entries = (try? fm.contentsOfDirectory(atPath: projPath.path)) ?? []
                 for entry in entries {
-                    let p = orgPath.appendingPathComponent(entry).path
+                    let p = projPath.appendingPathComponent(entry).path
                     if !knownPaths.contains(p) {
-                        // Best effort: prune via git, then remove dir.
-                        _ = try? git.run(["worktree", "prune"], cwd: config.repoRoot.path)
-                        try? fm.removeItem(atPath: p)
+                        // We may know the repo if a sibling worktree under the same
+                        // project still has an entry. Best-effort.
+                        let repo = store.all().first { $0.projectId == proj }?.repoRoot ?? ""
+                        orphansByRepo[repo, default: []].append(p)
                     }
+                }
+            }
+            for (repo, paths) in orphansByRepo {
+                if !repo.isEmpty {
+                    _ = try? git.run(["worktree", "prune"], cwd: repo)
+                }
+                for p in paths {
+                    try? fm.removeItem(atPath: p)
                 }
             }
         }

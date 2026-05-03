@@ -82,10 +82,12 @@ public struct LivingTask: Codable, Identifiable, Equatable, Sendable {
 public struct Worktree: Codable, Identifiable, Equatable, Sendable {
     public let id: String        // matches taskId for v0
     public let taskId: String
+    public let projectId: String  // host project; "" for legacy decoded rows
     public let orgId: String
     public let slug: String
     public let path: String      // absolute path on disk
-    public let branch: String    // e.g. "agent/<slug>"
+    public let repoRoot: String  // absolute path to the host git repo
+    public let branch: String    // e.g. "living/<slug>-<taskShort>"
     public var state: WorktreeState
     public var pid: Int32?
     public var createdAt: Date
@@ -94,9 +96,11 @@ public struct Worktree: Codable, Identifiable, Equatable, Sendable {
     public init(
         id: String,
         taskId: String,
+        projectId: String = "",
         orgId: String,
         slug: String,
         path: String,
+        repoRoot: String = "",
         branch: String,
         state: WorktreeState = .provisioning,
         pid: Int32? = nil,
@@ -105,14 +109,37 @@ public struct Worktree: Codable, Identifiable, Equatable, Sendable {
     ) {
         self.id = id
         self.taskId = taskId
+        self.projectId = projectId
         self.orgId = orgId
         self.slug = slug
         self.path = path
+        self.repoRoot = repoRoot
         self.branch = branch
         self.state = state
         self.pid = pid
         self.createdAt = createdAt
         self.archivedAt = archivedAt
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, taskId, projectId, orgId, slug, path, repoRoot, branch
+        case state, pid, createdAt, archivedAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decode(String.self, forKey: .id)
+        self.taskId = try c.decode(String.self, forKey: .taskId)
+        self.projectId = try c.decodeIfPresent(String.self, forKey: .projectId) ?? ""
+        self.orgId = try c.decode(String.self, forKey: .orgId)
+        self.slug = try c.decode(String.self, forKey: .slug)
+        self.path = try c.decode(String.self, forKey: .path)
+        self.repoRoot = try c.decodeIfPresent(String.self, forKey: .repoRoot) ?? ""
+        self.branch = try c.decode(String.self, forKey: .branch)
+        self.state = try c.decode(WorktreeState.self, forKey: .state)
+        self.pid = try c.decodeIfPresent(Int32.self, forKey: .pid)
+        self.createdAt = try c.decode(Date.self, forKey: .createdAt)
+        self.archivedAt = try c.decodeIfPresent(Date.self, forKey: .archivedAt)
     }
 }
 

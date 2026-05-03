@@ -135,6 +135,32 @@ public final class NumenClient {
         return try await post("/api/living/context/preview", body: Body(task: task, max_tokens: maxTokens))
     }
 
+    // MARK: - Wiki / Living PRD
+
+    /// Lists the orgs the authenticated user belongs to. Mac app uses the
+    /// first one as the active org for wiki/PRD calls.
+    public func listOrgs() async throws -> [OrgSummary] {
+        let page: OrgListPage = try await get("/api/orgs")
+        return page.items
+    }
+
+    public func getWikiLanding(orgId: String) async throws -> WikiLanding {
+        try await get("/api/orgs/\(orgId)/wiki")
+    }
+
+    public func getWikiFeature(orgId: String, slug: String) async throws -> WikiFeatureDetail {
+        try await get("/api/orgs/\(orgId)/wiki/features/\(slug)")
+    }
+
+    public func getWikiConcept(orgId: String, slug: String) async throws -> WikiConceptDetail {
+        try await get("/api/orgs/\(orgId)/wiki/concepts/\(slug)")
+    }
+
+    /// Triggers wiki regeneration. Returns immediately with the result.
+    public func generateWiki(orgId: String) async throws -> WikiGenerateResult {
+        try await postEmpty("/api/orgs/\(orgId)/wiki/generate")
+    }
+
     // MARK: - HTTP helpers
 
     private struct EmptyResponse: Codable {}
@@ -161,6 +187,11 @@ public final class NumenClient {
     private func post<B: Encodable, R: Decodable>(_ path: String, body: B) async throws -> R {
         var req = try makeRequest("POST", path)
         req.httpBody = try encoder.encode(body)
+        return try await execute(req)
+    }
+
+    private func postEmpty<R: Decodable>(_ path: String) async throws -> R {
+        let req = try makeRequest("POST", path)
         return try await execute(req)
     }
 

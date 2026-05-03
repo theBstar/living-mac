@@ -18,6 +18,21 @@ final class AppStore: ObservableObject {
     @Published var filter: String = ""
     @Published var focusFilterRequest: UUID = UUID()
     @Published var loginPrompt: Bool = false
+    @Published var selectedSection: SidebarSection = .tasks
+    @Published var currentOrgId: String?
+    @Published var orgs: [OrgSummary] = []
+    @Published var wikiLanding: WikiLanding?
+    @Published var wikiLandingError: String?
+    @Published var wikiLandingLoading: Bool = false
+    @Published var openFeatureSlug: String?
+    @Published var openConceptSlug: String?
+    @Published var featureDetail: WikiFeatureDetail?
+    @Published var featureDetailLoading: Bool = false
+    @Published var featureDetailError: String?
+    @Published var conceptDetail: WikiConceptDetail?
+    @Published var conceptDetailLoading: Bool = false
+    @Published var conceptDetailError: String?
+    @Published var wikiGenerating: Bool = false
     @Published private(set) var apiBase: String
 
     static let apiBaseUserDefaultsKey = "livingApiBase"
@@ -85,6 +100,34 @@ final class AppStore: ObservableObject {
         return URL(string: "\(trimmed)/auth/living-mac")
     }
 
+    enum SidebarSection: String, CaseIterable, Identifiable {
+        case tasks
+        case livingPRD
+        case connections
+        case eventLog
+        case sessions
+        case settings
+
+        public var id: String { rawValue }
+        public var label: String {
+            switch self {
+            case .tasks: return "Tasks"
+            case .livingPRD: return "Living PRD"
+            case .connections: return "Connections"
+            case .eventLog: return "Event log"
+            case .sessions: return "Sessions"
+            case .settings: return "Settings"
+            }
+        }
+        public var groupTitle: String {
+            switch self {
+            case .tasks, .livingPRD, .connections: return "Workspace"
+            case .eventLog, .sessions: return "Activity"
+            case .settings: return "Account"
+            }
+        }
+    }
+
     enum RightPaneTab: String, CaseIterable, Identifiable {
         case terminal, context, files, diff
         var id: String { rawValue }
@@ -150,6 +193,8 @@ final class AppStore: ObservableObject {
 
         if keychain.getToken() == nil {
             loginPrompt = true
+        } else {
+            Task { await refreshOrgs() }
         }
     }
 
@@ -192,14 +237,23 @@ final class AppStore: ObservableObject {
         numen = NumenClient(baseURL: url, tokenProvider: keychain)
         queue = EventQueue(storeURL: livingDir.appendingPathComponent("events.jsonl"), sink: numen)
         loginPrompt = (keychain.getToken() == nil)
-        Task { await refreshTasks() }
+        currentOrgId = nil
+        orgs = []
+        wikiLanding = nil
+        Task {
+            await refreshOrgs()
+            await refreshTasks()
+        }
     }
 
     func handleURL(_ url: URL) {
         if let token = try? keychain.handleCallbackURL(url) {
             loginPrompt = false
             _ = token
-            Task { await refreshTasks() }
+            Task {
+                await refreshOrgs()
+                await refreshTasks()
+            }
         }
     }
 
@@ -210,6 +264,110 @@ final class AppStore: ObservableObject {
         } catch {
             // Soft-fail; offline mode still renders local state.
         }
+    }
+
+    /// Loads the user's orgs and pins currentOrgId to the first one. Mac app
+    /// has no org-switcher yet — first org is "active org" for wiki calls.
+    func refreshOrgs() async {
+        do {
+            let list = try await numen.listOrgs()
+            orgs = list
+            if currentOrgId == nil { currentOrgId = list.first?.id }
+        } catch {
+            // soft-fail
+        }
+    }
+
+    func refreshWikiLanding() async {
+        if currentOrgId == nil { await refreshOrgs() }
+        guard let org = currentOrgId else {
+            wikiLandingError = "No org found for current account."
+            return
+        }
+        wikiLandingLoading = true
+        wikiLandingError = nil
+        defer { wikiLandingLoading = false }
+        do {
+            wikiLanding = try await numen.getWikiLanding(orgId: org)
+        } catch NumenClientError.notFound {
+            wikiLandingError = "Wiki has not been generated yet."
+        } catch {
+            wikiLandingError = describe(error)
+        }
+    }
+
+    func openFeature(slug: String) {
+        openFeatureSlug = slug
+        openConceptSlug = nil
+        Task { await loadFeatureDetail(slug: slug) }
+    }
+
+    func openConcept(slug: String) {
+        openConceptSlug = slug
+        openFeatureSlug = nil
+        Task { await loadConceptDetail(slug: slug) }
+    }
+
+    func closeWikiDetail() {
+        openFeatureSlug = nil
+        openConceptSlug = nil
+        featureDetail = nil
+        conceptDetail = nil
+        featureDetailError = nil
+        conceptDetailError = nil
+    }
+
+    private func loadFeatureDetail(slug: String) async {
+        guard let org = currentOrgId else { return }
+        featureDetailLoading = true
+        featureDetailError = nil
+        defer { featureDetailLoading = false }
+        do {
+            featureDetail = try await numen.getWikiFeature(orgId: org, slug: slug)
+        } catch NumenClientError.notFound {
+            featureDetailError = "Feature not found."
+        } catch {
+            featureDetailError = describe(error)
+        }
+    }
+
+    private func loadConceptDetail(slug: String) async {
+        guard let org = currentOrgId else { return }
+        conceptDetailLoading = true
+        conceptDetailError = nil
+        defer { conceptDetailLoading = false }
+        do {
+            conceptDetail = try await numen.getWikiConcept(orgId: org, slug: slug)
+        } catch NumenClientError.notFound {
+            conceptDetailError = "Concept not found."
+        } catch {
+            conceptDetailError = describe(error)
+        }
+    }
+
+    func regenerateWiki() {
+        guard let org = currentOrgId else { return }
+        wikiGenerating = true
+        Task {
+            defer { Task { @MainActor in self.wikiGenerating = false } }
+            _ = try? await numen.generateWiki(orgId: org)
+            await refreshWikiLanding()
+        }
+    }
+
+    private func describe(_ error: Error) -> String {
+        if let e = error as? NumenClientError {
+            switch e {
+            case .missingToken: return "Sign in required."
+            case .unauthorized: return "Not authorized for this org."
+            case .notFound: return "Not found."
+            case .offline: return "Offline."
+            case .server(let s, _): return "Server error \(s)."
+            case .decoding(let m): return "Bad response: \(m)"
+            case .transport(let m): return "Network error: \(m)"
+            }
+        }
+        return error.localizedDescription
     }
 
     func startNewTask() {

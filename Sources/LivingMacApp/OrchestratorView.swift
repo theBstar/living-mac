@@ -29,7 +29,7 @@ struct OrchestratorView: View {
 
             Divider().background(Theme.border)
 
-            TaskListPane()
+            MiddlePane()
                 .frame(maxWidth: .infinity)
                 .background(Theme.bg)
 
@@ -82,6 +82,19 @@ struct CollapsedWorktreeStrip: View {
 }
 
 struct SidebarView: View {
+    @EnvironmentObject var store: AppStore
+
+    private var groups: [(String, [AppStore.SidebarSection])] {
+        var dict: [String: [AppStore.SidebarSection]] = [:]
+        var order: [String] = []
+        for section in AppStore.SidebarSection.allCases {
+            let key = section.groupTitle
+            if dict[key] == nil { order.append(key) }
+            dict[key, default: []].append(section)
+        }
+        return order.map { ($0, dict[$0] ?? []) }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
             HStack(spacing: 8) {
@@ -91,37 +104,33 @@ struct SidebarView: View {
             .padding(.horizontal, 16)
             .padding(.top, 16)
 
-            sidebarSection("Workspace", items: [
-                ("Tasks", true),
-                ("Living PRD", false),
-                ("Connections", false)
-            ])
-            sidebarSection("Activity", items: [
-                ("Event log", false),
-                ("Sessions", false)
-            ])
-            sidebarSection("Account", items: [
-                ("Settings", false)
-            ])
+            ForEach(groups, id: \.0) { title, sections in
+                sidebarGroup(title, sections: sections)
+            }
             Spacer()
         }
     }
 
-    private func sidebarSection(_ title: String, items: [(String, Bool)]) -> some View {
+    private func sidebarGroup(_ title: String, sections: [AppStore.SidebarSection]) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             Text(title.uppercased())
                 .font(Theme.monoSm)
                 .foregroundColor(Theme.textDim)
                 .padding(.horizontal, 16)
-            ForEach(items, id: \.0) { name, active in
-                HStack {
-                    Text(name)
-                        .foregroundColor(active ? Theme.mint : Theme.text)
-                    Spacer()
+            ForEach(sections) { section in
+                let active = store.selectedSection == section
+                Button(action: { store.selectedSection = section }) {
+                    HStack {
+                        Text(section.label)
+                            .foregroundColor(active ? Theme.mint : Theme.text)
+                        Spacer()
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 4)
+                    .background(active ? Theme.panelAlt : Color.clear)
+                    .contentShape(Rectangle())
                 }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 4)
-                .background(active ? Theme.panelAlt : Color.clear)
+                .buttonStyle(.plain)
             }
         }
     }

@@ -65,6 +65,14 @@ struct OrchestratorView: View {
         .sheet(isPresented: $store.loginPrompt) { LoginPromptView() }
         .sheet(isPresented: $store.showOnboarding) { OnboardingView() }
         .sheet(isPresented: $store.showAddProject) { AddProjectModal() }
+        .sheet(isPresented: Binding(
+            get: { store.archivePromptTaskId != nil },
+            set: { if !$0 { store.dismissArchivePrompt() } }
+        )) {
+            if let id = store.archivePromptTaskId {
+                ArchiveWorktreePrompt(taskId: id)
+            }
+        }
         .animation(.easeInOut(duration: 0.18), value: store.rightPaneCollapsed)
     }
 }
@@ -278,6 +286,7 @@ struct TaskRow: View {
                 .foregroundColor(Theme.textDim)
             Text(task.name)
                 .lineLimit(1)
+            ShipBadge(taskId: task.id)
             Spacer()
             Text(task.runtime.rawValue)
                 .font(Theme.monoSm)
@@ -340,5 +349,86 @@ struct LoginPromptView: View {
         .padding(40)
         .frame(width: 520, height: 260)
         .multilineTextAlignment(.center)
+    }
+}
+
+
+/// Tiny indicator next to a sidebar task row showing PR/merge state.
+/// Reads `AppStore.taskPullRequests[taskId]`. Hidden when no PR exists.
+struct ShipBadge: View {
+    let taskId: String
+    @EnvironmentObject var store: AppStore
+
+    private var pr: LivingPullRequest? { store.taskPullRequests[taskId] }
+
+    var body: some View {
+        if let pr = pr {
+            icon(for: pr).help(pr.prUrl ?? pr.branchName)
+        } else {
+            EmptyView()
+        }
+    }
+
+    @ViewBuilder
+    private func icon(for pr: LivingPullRequest) -> some View {
+        switch (pr.prState, pr.mergeStateStatus) {
+        case (.merged, _):
+            Image(systemName: "checkmark.seal.fill")
+                .foregroundColor(Theme.purple).font(Theme.monoSm)
+        case (.open, .clean):
+            Image(systemName: "checkmark.circle.fill")
+                .foregroundColor(Theme.mint).font(Theme.monoSm)
+        case (.open, .dirty):
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundColor(Theme.red).font(Theme.monoSm)
+        case (.open, .behind), (.open, .blocked):
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundColor(Color.orange).font(Theme.monoSm)
+        case (.open, .hasHooks):
+            Image(systemName: "clock.fill")
+                .foregroundColor(Theme.blue).font(Theme.monoSm)
+        case (.draft, _):
+            Image(systemName: "doc.fill")
+                .foregroundColor(Theme.textDim).font(Theme.monoSm)
+        default:
+            EmptyView()
+        }
+    }
+}
+
+
+/// Post-merge prompt offering to archive the task's worktree. Reuses the
+/// existing WorktreeManager.archive(id:) which runs `git worktree remove`.
+struct ArchiveWorktreePrompt: View {
+    let taskId: String
+    @EnvironmentObject var store: AppStore
+
+    private var task: LivingTask? { store.tasks.first { $0.id == taskId } }
+    private var worktree: Worktree? { store.taskWorktrees[taskId] }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Archive worktree?")
+                .font(.headline)
+            if let task = task, let wt = worktree {
+                Text("Task \"\(task.name)\" merged successfully.")
+                    .font(Theme.monoSm).foregroundColor(Theme.textDim)
+                Text("Worktree path: \(wt.path)")
+                    .font(Theme.monoSm).foregroundColor(Theme.textDim)
+                Text("Branch: \(wt.branch)")
+                    .font(Theme.monoSm).foregroundColor(Theme.textDim)
+            }
+            Text("Archiving runs `git worktree remove --force` on this directory. The branch is preserved on origin.")
+                .font(Theme.monoSm).foregroundColor(Theme.textDim)
+            HStack {
+                Spacer()
+                Button("Keep") { store.dismissArchivePrompt() }
+                    .keyboardShortcut(.cancelAction)
+                Button("Archive Now") { store.archiveWorktreeFromPrompt(taskId) }
+                    .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(20)
+        .frame(width: 460)
     }
 }

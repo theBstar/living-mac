@@ -75,6 +75,18 @@ final class AppStore: ObservableObject {
     /// to the task-detail tabs (header, diff base, files).
     @Published var taskWorktrees: [String: Worktree] = [:]
 
+    /// PR/merge state per task. Populated as the user drives the Ship tab
+    /// (Push & Open PR, Merge, Local Merge), and refreshed by the
+    /// background poller every 30s for any task whose PR is still open.
+    @Published var taskPullRequests: [String: LivingPullRequest] = [:]
+
+    /// Cached gh auth status. nil until first refresh; updated when the user
+    /// opens the Ship tab and after a successful gh auth login.
+    @Published var ghAuth: GhAuthState?
+
+    /// Drives the post-merge "Archive worktree?" sheet. nil = not showing.
+    @Published var archivePromptTaskId: String?
+
     static let apiBaseUserDefaultsKey = "livingApiBase"
     static let onboardingDismissedKey = "livingHasOnboarded"
     static let apiBaseDefault = "https://numen.team"
@@ -174,7 +186,7 @@ final class AppStore: ObservableObject {
     /// dropped the `.terminal` case (terminals are their own dynamic zone)
     /// and added `.events` as the placeholder Lane C will fill.
     enum RightPaneTab: String, CaseIterable, Identifiable {
-        case context, files, diff, events
+        case context, files, diff, events, ship
         var id: String { rawValue }
         var label: String { rawValue.capitalized }
     }
@@ -192,6 +204,8 @@ final class AppStore: ObservableObject {
     private var queue: EventQueue
     private let livingDir: URL
     private let worktreeManager: WorktreeManager
+    let mergeService: MergeService = MergeService()
+    private var prPollerTask: Task<Void, Never>?
     private let database: Database?
     let projectStore: ProjectStore?
     private var subprocesses: [String: AgentSubprocess] = [:]
@@ -297,6 +311,8 @@ final class AppStore: ObservableObject {
         } else {
             Task { await refreshOrgs() }
         }
+
+        startPrPoller()
     }
 
     private static func migrateLegacyToken(backend: KeychainBackend) {
@@ -715,6 +731,202 @@ final class AppStore: ObservableObject {
         terminalSessions[taskId] = nil
         activeSessionId[taskId] = nil
         taskCwds[taskId] = nil
+    }
+
+    // MARK: - Ship / merge actions
+
+    /// Refresh the gh auth status. Called when the Ship tab appears.
+    func refreshGhAuth() async {
+        let state = await mergeService.checkGhAuth()
+        ghAuth = state
+    }
+
+    /// Returns the resolved owner/repo slug for the worktree's origin remote,
+    /// or nil if the remote URL is unparseable. Reads via SystemCommandRunner
+    /// off-main; safe to call from the main actor.
+    nonisolated func repoSlug(for worktree: Worktree) async -> String? {
+        try? await Task.detached(priority: .userInitiated) { [worktree] in
+            try MergeService().repoSlug(worktree: worktree)
+        }.value
+    }
+
+    /// Default base branch as known to git: `git symbolic-ref refs/remotes/origin/HEAD`.
+    /// Falls back to "main".
+    nonisolated func defaultBaseBranch(for worktree: Worktree) async -> String {
+        await Task.detached(priority: .userInitiated) { [worktree] in
+            MergeService().defaultBaseBranch(worktree: worktree)
+        }.value
+    }
+
+    /// Push the worktree branch + open PR via gh. On success records both
+    /// events with Numen and stashes the returned LivingPullRequest in
+    /// taskPullRequests so the UI flips to "open" state immediately.
+    func pushAndOpenPullRequest(
+        taskId: String,
+        baseBranch: String,
+        title: String,
+        body: String,
+        draft: Bool
+    ) async throws {
+        guard let wt = taskWorktrees[taskId] else { return }
+        let sha = try await mergeService.pushBranch(worktree: wt)
+        try? await numen.recordBranchPushed(taskId: taskId, branchName: wt.branch, commitSha: sha)
+        let ref = try await mergeService.createPullRequest(
+            worktree: wt,
+            baseBranch: baseBranch,
+            title: title,
+            body: body,
+            draft: draft
+        )
+        let updated = try await numen.upsertPullRequest(
+            taskId: taskId,
+            branchName: wt.branch,
+            baseBranch: baseBranch,
+            provider: .github,
+            prNumber: ref.number,
+            prUrl: ref.url,
+            commitHeadSha: ref.headSha,
+            draft: draft
+        )
+        taskPullRequests[taskId] = updated
+    }
+
+    /// Polls a single PR's state from gh and patches Numen accordingly.
+    /// Used by the background poller and the manual "Refresh" button on
+    /// the Ship tab.
+    func refreshPullRequestState(taskId: String) async {
+        guard let wt = taskWorktrees[taskId],
+              let pr = taskPullRequests[taskId],
+              let prNumber = pr.prNumber else { return }
+        let slug: String
+        do {
+            slug = try mergeService.repoSlug(worktree: wt)
+        } catch {
+            return
+        }
+        let state: PullRequestState
+        do {
+            state = try await mergeService.fetchPullRequestState(repoSlug: slug, prNumber: prNumber)
+        } catch {
+            return
+        }
+        // Map gh's UPPERCASE state to our lowercase enum values.
+        let mappedState = LivingPrState(rawValue: state.state.lowercased()) ?? pr.prState
+        let mappedMerge = LivingMergeStateStatus(rawValue: state.mergeStateStatus.lowercased())
+            ?? .unknown
+        if mappedState == pr.prState
+            && mappedMerge == pr.mergeStateStatus
+            && state.headRefOid == (pr.commitHeadSha ?? "") {
+            return  // no change; skip the round trip
+        }
+        do {
+            let updated = try await numen.updatePullRequest(
+                taskId: taskId,
+                prState: mappedState,
+                mergeStateStatus: mappedMerge,
+                commitHeadSha: state.headRefOid
+            )
+            taskPullRequests[taskId] = updated
+        } catch {
+            // Best-effort; UI continues to render the cached PR.
+        }
+    }
+
+    /// Merge the PR via gh, record the merge with Numen, prompt for archive.
+    func mergePullRequest(taskId: String, strategy: LivingMergeStrategy) async throws {
+        guard let wt = taskWorktrees[taskId],
+              let pr = taskPullRequests[taskId],
+              let prNumber = pr.prNumber else { return }
+        let slug = try mergeService.repoSlug(worktree: wt)
+        try await mergeService.mergePullRequest(repoSlug: slug, prNumber: prNumber, strategy: strategy)
+        let mergedSha: String
+        if let cached = pr.commitHeadSha {
+            mergedSha = cached
+        } else {
+            mergedSha = try mergeService.headSha(worktreePath: wt.path)
+        }
+        let updated = try await numen.recordMerge(
+            taskId: taskId,
+            strategy: strategy,
+            mergedCommitSha: mergedSha
+        )
+        taskPullRequests[taskId] = updated
+        archivePromptTaskId = taskId
+    }
+
+    /// Run a local merge directly into the host repo's base branch. Records
+    /// the merge with Numen as provider=local (creates the PR row implicitly
+    /// via the upsert step so /merge has a row to mutate).
+    func runLocalMerge(
+        taskId: String,
+        baseBranch: String,
+        strategy: LivingMergeStrategy,
+        commitMessage: String
+    ) async throws {
+        guard let wt = taskWorktrees[taskId] else { return }
+        // The /merge endpoint expects a pull-request row to exist (provider
+        // can be local). Upsert one before merging so the call below succeeds.
+        let pr = try await numen.upsertPullRequest(
+            taskId: taskId,
+            branchName: wt.branch,
+            baseBranch: baseBranch,
+            provider: .local,
+            prNumber: nil,
+            prUrl: nil,
+            commitHeadSha: nil,
+            draft: false
+        )
+        taskPullRequests[taskId] = pr
+        let mergedSha = try await mergeService.localMerge(
+            worktree: wt,
+            baseBranch: baseBranch,
+            strategy: strategy,
+            commitMessage: commitMessage
+        )
+        let updated = try await numen.recordMerge(
+            taskId: taskId,
+            strategy: strategy,
+            mergedCommitSha: mergedSha
+        )
+        taskPullRequests[taskId] = updated
+        archivePromptTaskId = taskId
+    }
+
+    /// Archive the worktree from the post-merge prompt. Reuses the existing
+    /// WorktreeManager.archive(id:) which already runs `git worktree remove`.
+    func archiveWorktreeFromPrompt(_ taskId: String) {
+        try? worktreeManager.archive(id: taskId)
+        var wt = taskWorktrees[taskId]
+        wt?.state = .archived
+        wt?.archivedAt = Date()
+        if let updated = wt {
+            taskWorktrees[taskId] = updated
+        }
+        archivePromptTaskId = nil
+    }
+
+    func dismissArchivePrompt() {
+        archivePromptTaskId = nil
+    }
+
+    // MARK: - PR background poller
+
+    private func startPrPoller() {
+        prPollerTask?.cancel()
+        prPollerTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 30 * 1_000_000_000)
+                guard let self = self else { return }
+                let openPrTaskIds = await MainActor.run { () -> [String] in
+                    self.taskPullRequests
+                        .filter { $0.value.prState == .open || $0.value.prState == .draft }
+                        .map { $0.key }
+                }
+                for taskId in openPrTaskIds {
+                    await self.refreshPullRequestState(taskId: taskId)
+                }
+            }
+        }
     }
 
     private static func shellEnv() -> [String: String] {

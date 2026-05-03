@@ -5,6 +5,7 @@ final class WorktreeManagerTests: XCTestCase {
     var tmp: URL!
     var rootDir: URL!
     var repoRoot: URL!
+    var project: Project!
 
     override func setUp() {
         tmp = URL(fileURLWithPath: NSTemporaryDirectory())
@@ -13,6 +14,7 @@ final class WorktreeManagerTests: XCTestCase {
         rootDir = tmp.appendingPathComponent("wt")
         repoRoot = tmp.appendingPathComponent("repo")
         try? FileManager.default.createDirectory(at: repoRoot, withIntermediateDirectories: true)
+        project = Project(id: "p1", name: "repo", path: repoRoot, defaultBranch: "main")
     }
 
     override func tearDown() {
@@ -28,7 +30,7 @@ final class WorktreeManagerTests: XCTestCase {
         now: @escaping () -> Date = Date.init
     ) -> WorktreeManager {
         WorktreeManager(
-            config: WorktreeManagerConfig(rootDir: rootDir, repoRoot: repoRoot, diskCapBytes: capBytes, ttlSeconds: ttl),
+            config: WorktreeManagerConfig(rootDir: rootDir, diskCapBytes: capBytes, ttlSeconds: ttl),
             git: git,
             store: store,
             probe: probe,
@@ -42,34 +44,29 @@ final class WorktreeManagerTests: XCTestCase {
         git.errorByCommand["rev-parse"] = GitError(exitCode: 128, stderr: "unknown")
         let mgr = makeManager(git: git)
 
-        let wt = try mgr.provision(taskId: "t1", orgId: "org1", slug: "fix-the-thing")
+        let wt = try mgr.provision(taskId: "t1", project: project, slug: "fix-the-thing")
 
-        XCTAssertEqual(wt.branch, "agent/fix-the-thing")
+        XCTAssertEqual(wt.branch, "living/fix-the-thing")
         XCTAssertEqual(wt.state, .ready)
-        XCTAssertTrue(wt.path.hasSuffix("org1/t1-fix-the-thing"))
-        // Verify git was actually called with worktree add.
-        XCTAssertTrue(git.invocations.contains { $0.args.first == "worktree" && $0.args.contains("add") })
+        XCTAssertEqual(wt.projectId, "p1")
+        XCTAssertEqual(wt.repoRoot, repoRoot.path)
+        XCTAssertTrue(wt.path.hasSuffix("p1/t1-fix-the-thing"))
+        // Verify git was actually called with worktree add against the project repo.
+        XCTAssertTrue(git.invocations.contains {
+            $0.args.first == "worktree" && $0.args.contains("add") && $0.cwd == self.repoRoot.path
+        })
     }
 
     func testBranchCollisionRecoversWithSuffix() throws {
-        let git = FakeGitRunner()
-        // First two rev-parse calls succeed (branch exists), third fails.
-        git.errorQueueByCommand["rev-parse"] = [
-            // Attempt 1: "agent/foo" -> exists (no error returned = branch found)
-            // Attempt 2: "agent/foo-2" -> exists
-            // Attempt 3: "agent/foo-3" -> not found (throws)
-        ]
-        // Use a counter via a custom GitRunning instead.
-        let custom = CountingGitRunner(existing: ["agent/foo", "agent/foo-2"])
+        let custom = CountingGitRunner(existing: ["living/foo", "living/foo-2"])
         let mgr = WorktreeManager(
-            config: WorktreeManagerConfig(rootDir: rootDir, repoRoot: repoRoot),
+            config: WorktreeManagerConfig(rootDir: rootDir),
             git: custom,
             store: InMemoryWorktreeStore(),
             probe: AlwaysDeadProbe()
         )
-        _ = git // silence
-        let wt = try mgr.provision(taskId: "t1", orgId: "o", slug: "foo")
-        XCTAssertEqual(wt.branch, "agent/foo-3")
+        let wt = try mgr.provision(taskId: "t1", project: project, slug: "foo")
+        XCTAssertEqual(wt.branch, "living/foo-3")
     }
 
     func testProvisionFailsOnDiskCap() throws {
@@ -80,7 +77,7 @@ final class WorktreeManagerTests: XCTestCase {
 
         let mgr = makeManager(capBytes: 100)  // 100 bytes cap
 
-        XCTAssertThrowsError(try mgr.provision(taskId: "t1", orgId: "o", slug: "x")) { err in
+        XCTAssertThrowsError(try mgr.provision(taskId: "t1", project: project, slug: "x")) { err in
             guard case WorktreeError.diskCapExceeded = err else {
                 return XCTFail("expected diskCapExceeded, got \(err)")
             }
@@ -88,13 +85,13 @@ final class WorktreeManagerTests: XCTestCase {
     }
 
     func testProvisionFailsWhenPathExists() throws {
-        let path = rootDir.appendingPathComponent("o").appendingPathComponent("t1-x")
+        let path = rootDir.appendingPathComponent("p1").appendingPathComponent("t1-x")
         try FileManager.default.createDirectory(at: path, withIntermediateDirectories: true)
         let git = FakeGitRunner()
         git.errorByCommand["rev-parse"] = GitError(exitCode: 128, stderr: "unknown")
         let mgr = makeManager(git: git)
 
-        XCTAssertThrowsError(try mgr.provision(taskId: "t1", orgId: "o", slug: "x")) { err in
+        XCTAssertThrowsError(try mgr.provision(taskId: "t1", project: project, slug: "x")) { err in
             guard case WorktreeError.alreadyExists = err else {
                 return XCTFail("expected alreadyExists, got \(err)")
             }
@@ -103,10 +100,10 @@ final class WorktreeManagerTests: XCTestCase {
 
     func testReconcileArchivesOrphanWithDeadPid() throws {
         let store = InMemoryWorktreeStore()
-        let path = rootDir.appendingPathComponent("o").appendingPathComponent("t1-x")
+        let path = rootDir.appendingPathComponent("p1").appendingPathComponent("t1-x")
         try FileManager.default.createDirectory(at: path, withIntermediateDirectories: true)
-        let wt = Worktree(id: "t1", taskId: "t1", orgId: "o", slug: "x", path: path.path,
-                          branch: "agent/x", state: .running, pid: 999999)
+        let wt = Worktree(id: "t1", taskId: "t1", projectId: "p1", orgId: "", slug: "x", path: path.path,
+                          repoRoot: repoRoot.path, branch: "living/x", state: .running, pid: 999999)
         store.upsert(wt)
         let mgr = makeManager(store: store, probe: AlwaysDeadProbe())
 
@@ -117,10 +114,10 @@ final class WorktreeManagerTests: XCTestCase {
 
     func testReconcileLeavesAliveProcessRunning() throws {
         let store = InMemoryWorktreeStore()
-        let path = rootDir.appendingPathComponent("o").appendingPathComponent("t1-x")
+        let path = rootDir.appendingPathComponent("p1").appendingPathComponent("t1-x")
         try FileManager.default.createDirectory(at: path, withIntermediateDirectories: true)
-        let wt = Worktree(id: "t1", taskId: "t1", orgId: "o", slug: "x", path: path.path,
-                          branch: "agent/x", state: .running, pid: 1)
+        let wt = Worktree(id: "t1", taskId: "t1", projectId: "p1", orgId: "", slug: "x", path: path.path,
+                          repoRoot: repoRoot.path, branch: "living/x", state: .running, pid: 1)
         store.upsert(wt)
         let mgr = makeManager(store: store, probe: AlwaysAliveProbe())
 
@@ -130,7 +127,7 @@ final class WorktreeManagerTests: XCTestCase {
     }
 
     func testReconcileRemovesOrphanDirectoryNotInStore() throws {
-        let orphan = rootDir.appendingPathComponent("o").appendingPathComponent("ghost-task")
+        let orphan = rootDir.appendingPathComponent("p1").appendingPathComponent("ghost-task")
         try FileManager.default.createDirectory(at: orphan, withIntermediateDirectories: true)
         let mgr = makeManager()
 
@@ -141,12 +138,12 @@ final class WorktreeManagerTests: XCTestCase {
 
     func testTTLCleanupRemovesOldArchivedWorktrees() throws {
         let store = InMemoryWorktreeStore()
-        let oldPath = rootDir.appendingPathComponent("o").appendingPathComponent("old")
+        let oldPath = rootDir.appendingPathComponent("p1").appendingPathComponent("old")
         try FileManager.default.createDirectory(at: oldPath, withIntermediateDirectories: true)
         let now = Date()
         let oldWt = Worktree(
-            id: "old", taskId: "old", orgId: "o", slug: "x",
-            path: oldPath.path, branch: "agent/x",
+            id: "old", taskId: "old", projectId: "p1", orgId: "", slug: "x",
+            path: oldPath.path, repoRoot: repoRoot.path, branch: "living/x",
             state: .archived, archivedAt: now.addingTimeInterval(-8 * 24 * 3600)
         )
         store.upsert(oldWt)
@@ -161,16 +158,19 @@ final class WorktreeManagerTests: XCTestCase {
     func testArchiveRunsGitWorktreeRemove() throws {
         let store = InMemoryWorktreeStore()
         let git = FakeGitRunner()
-        let path = rootDir.appendingPathComponent("o").appendingPathComponent("t1-x")
+        let path = rootDir.appendingPathComponent("p1").appendingPathComponent("t1-x")
         try FileManager.default.createDirectory(at: path, withIntermediateDirectories: true)
-        store.upsert(Worktree(id: "t1", taskId: "t1", orgId: "o", slug: "x",
-                              path: path.path, branch: "agent/x", state: .ready))
+        store.upsert(Worktree(id: "t1", taskId: "t1", projectId: "p1", orgId: "", slug: "x",
+                              path: path.path, repoRoot: repoRoot.path,
+                              branch: "living/x", state: .ready))
         let mgr = makeManager(git: git, store: store)
 
         try mgr.archive(id: "t1")
 
         XCTAssertEqual(store.get(id: "t1")?.state, .archived)
-        XCTAssertTrue(git.invocations.contains { $0.args.first == "worktree" && $0.args.contains("remove") })
+        XCTAssertTrue(git.invocations.contains {
+            $0.args.first == "worktree" && $0.args.contains("remove") && $0.cwd == self.repoRoot.path
+        })
     }
 
     func testArchiveUnknownIdThrows() {

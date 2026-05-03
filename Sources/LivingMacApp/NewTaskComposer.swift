@@ -8,20 +8,53 @@ struct NewTaskComposer: View {
     @EnvironmentObject var store: AppStore
 
     var body: some View {
-        switch store.newTaskState {
-        case .closed:
-            EmptyView()
-        case .composing(let text, let runtime):
-            ComposerInput(text: text, runtime: runtime)
-        case .previewing(let preview, let runtime, let included):
-            ContextPreviewRibbon(preview: preview, runtime: runtime, included: included)
-        case .dispatching:
-            HStack {
-                ProgressView().controlSize(.small)
-                Text("dispatching…").foregroundColor(Theme.textDim)
+        // Block the composer entirely when no project is selected — Living
+        // can't pick a worktree cwd without one. Surface a clear CTA instead.
+        if store.currentProject == nil {
+            switch store.newTaskState {
+            case .closed: EmptyView()
+            default: NoProjectCTA()
             }
-            .padding(12)
+        } else {
+            switch store.newTaskState {
+            case .closed:
+                EmptyView()
+            case .composing(let text, let runtime):
+                ComposerInput(text: text, runtime: runtime)
+            case .previewing(let preview, let runtime, let included):
+                ContextPreviewRibbon(preview: preview, runtime: runtime, included: included)
+            case .dispatching:
+                HStack {
+                    ProgressView().controlSize(.small)
+                    Text("dispatching…").foregroundColor(Theme.textDim)
+                }
+                .padding(12)
+            }
         }
+    }
+}
+
+private struct NoProjectCTA: View {
+    @EnvironmentObject var store: AppStore
+    var body: some View {
+        HStack(spacing: 12) {
+            Image(systemName: "folder.badge.plus").foregroundColor(Theme.mint)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Add a project to dispatch tasks")
+                    .foregroundColor(Theme.text)
+                Text("Living needs a git repo as the worktree base.")
+                    .font(Theme.monoSm).foregroundColor(Theme.textDim)
+            }
+            Spacer()
+            Button("Add Project") { store.showAddProject = true; store.cancelNewTask() }
+                .buttonStyle(.plain)
+                .padding(.horizontal, 12).padding(.vertical, 6)
+                .background(Theme.mint.opacity(0.18))
+                .foregroundColor(Theme.mint)
+                .cornerRadius(4)
+        }
+        .padding(12)
+        .background(Theme.panel)
     }
 }
 
@@ -53,9 +86,18 @@ private struct ComposerInput: View {
                     .buttonStyle(.plain)
                     .foregroundColor(Theme.textDim)
             }
-            Text("⏎ preview context · esc cancel")
-                .font(Theme.monoSm)
-                .foregroundColor(Theme.textDim)
+            HStack(spacing: 6) {
+                Text("⏎ preview context · esc cancel")
+                    .font(Theme.monoSm)
+                    .foregroundColor(Theme.textDim)
+                Spacer()
+                if let p = store.currentProject {
+                    Text("in ")
+                        .font(Theme.monoSm).foregroundColor(Theme.textDim)
+                    + Text(p.name)
+                        .font(Theme.monoSm).foregroundColor(Theme.mint)
+                }
+            }
         }
         .padding(12)
         .background(Theme.panel)
@@ -87,6 +129,9 @@ private struct ContextPreviewRibbon: View {
                     Text(String(format: "$%.4f", cost)).foregroundColor(Theme.textDim)
                 }
                 Text("→ \(runtime.rawValue)").foregroundColor(Theme.textDim)
+                if let p = store.currentProject {
+                    Text("in \(p.name)").foregroundColor(Theme.textDim)
+                }
                 Spacer()
                 Button("cancel") { store.cancelNewTask() }.buttonStyle(.plain)
                 Button("dispatch") {

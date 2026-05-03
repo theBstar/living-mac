@@ -37,10 +37,15 @@ final class AppStore: ObservableObject {
     @Published var wikiGenerating: Bool = false
     @Published private(set) var apiBase: String
 
+    @Published private(set) var projects: [Project] = []
+    @Published private(set) var currentProjectId: String?
+    @Published var showAddProject: Bool = false
+
     static let apiBaseUserDefaultsKey = "livingApiBase"
     static let onboardingDismissedKey = "livingHasOnboarded"
     static let apiBaseDefault = "https://numen.team"
     static let apiBaseLocalhost = "http://localhost:8001"
+    static let selectedProjectIdKey = "livingSelectedProjectId"
 
     /// Resolution order, most-specific first:
     /// 1. UserDefaults (set via Settings UI, persists across launches)
@@ -150,8 +155,11 @@ final class AppStore: ObservableObject {
     private var queue: EventQueue
     private let livingDir: URL
     private let worktreeManager: WorktreeManager
+    private let database: Database?
+    let projectStore: ProjectStore?
     private var subprocesses: [String: AgentSubprocess] = [:]
     private var subscriptions: [String: AnyCancellable] = [:]
+    private var projectStoreSubscription: AnyCancellable?
 
     init() {
         let backend: KeychainBackend
@@ -179,14 +187,29 @@ final class AppStore: ObservableObject {
         self.queue = EventQueue(storeURL: livingDir.appendingPathComponent("events.jsonl"), sink: numen)
 
         let home = FileManager.default.homeDirectoryForCurrentUser
+        let worktreeRoot = home
+            .appendingPathComponent(".living", isDirectory: true)
+            .appendingPathComponent("worktrees", isDirectory: true)
         self.worktreeManager = WorktreeManager(
-            config: WorktreeManagerConfig(
-                rootDir: home.appendingPathComponent("wt"),
-                repoRoot: URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
-            )
+            config: WorktreeManagerConfig(rootDir: worktreeRoot)
         )
 
         try? worktreeManager.reconcile()
+
+        // GRDB-backed project store. If init fails (rare — usually permissions
+        // on Application Support), proceed with `database = nil`; the UI gates
+        // dispatch on `currentProject != nil`, so the user just sees the
+        // "Add a project" CTA and a console warning.
+        let dbURL = Database.defaultURL()
+        let db: Database?
+        do {
+            db = try Database(url: dbURL)
+        } catch {
+            db = nil
+            NSLog("Living: failed to open SQLite at \(dbURL.path): \(error)")
+        }
+        self.database = db
+        self.projectStore = db.map { ProjectStore(database: $0) }
 
         // One-time migration: pre-PR-2 builds stored a single token under
         // the legacy ``mcp-api-key`` account. Move it to the cloud slot
@@ -200,7 +223,37 @@ final class AppStore: ObservableObject {
         runtimes = detected
         let hasOnboarded = UserDefaults.standard.bool(forKey: AppStore.onboardingDismissedKey)
         let missingSupported = RuntimeDetector.supportedRuntimes.contains { (detected[$0]?.path) == nil }
+        // Initial onboarding decision; refined after projects load below.
         showOnboarding = !hasOnboarded && missingSupported
+
+        currentProjectId = UserDefaults.standard.string(forKey: AppStore.selectedProjectIdKey)
+
+        if let store = projectStore {
+            projectStoreSubscription = store.$projects
+                .receive(on: RunLoop.main)
+                .sink { [weak self] list in
+                    guard let self = self else { return }
+                    self.projects = list
+                    // If the persisted selection no longer exists, fall back
+                    // to the most-recently-used project.
+                    if let id = self.currentProjectId, list.contains(where: { $0.id == id }) == false {
+                        self.currentProjectId = list.first?.id
+                        UserDefaults.standard.set(self.currentProjectId, forKey: AppStore.selectedProjectIdKey)
+                    } else if self.currentProjectId == nil {
+                        self.currentProjectId = list.first?.id
+                        if self.currentProjectId != nil {
+                            UserDefaults.standard.set(self.currentProjectId, forKey: AppStore.selectedProjectIdKey)
+                        }
+                    }
+                    // Refine onboarding now that we know whether projects
+                    // exist — first-launch users with no projects also see
+                    // the project step, even if runtimes are present.
+                    if !hasOnboarded && (missingSupported || list.isEmpty) {
+                        self.showOnboarding = true
+                    }
+                }
+            Task { try? await store.reload() }
+        }
 
         if keychain.getToken() == nil {
             loginPrompt = true
@@ -381,6 +434,40 @@ final class AppStore: ObservableObject {
         return error.localizedDescription
     }
 
+    // MARK: - Projects
+
+    var currentProject: Project? {
+        guard let id = currentProjectId else { return nil }
+        return projects.first { $0.id == id }
+    }
+
+    /// Pick a project as the dispatch target. Persists across launches and
+    /// bumps `lastUsedAt` so it sorts to the top of the switcher next time.
+    func selectProject(_ id: String) async {
+        currentProjectId = id
+        UserDefaults.standard.set(id, forKey: AppStore.selectedProjectIdKey)
+        if let store = projectStore {
+            try? await store.touch(id: id)
+        }
+    }
+
+    func addProject(_ project: Project) async throws {
+        guard let store = projectStore else {
+            throw NSError(domain: "Living", code: -1, userInfo: [NSLocalizedDescriptionKey: "Project database unavailable."])
+        }
+        try await store.add(project)
+        await selectProject(project.id)
+    }
+
+    func removeProject(id: String) async throws {
+        guard let store = projectStore else { return }
+        try await store.remove(id: id)
+        if currentProjectId == id {
+            currentProjectId = projects.first?.id
+            UserDefaults.standard.set(currentProjectId, forKey: AppStore.selectedProjectIdKey)
+        }
+    }
+
     func startNewTask() {
         newTaskState = .composing(text: "", runtime: .claudeCode)
     }
@@ -400,6 +487,13 @@ final class AppStore: ObservableObject {
     }
 
     func dispatch(name: String, runtime: AgentRuntime, includedDocIds: [String]?) async {
+        guard currentProject != nil else {
+            // UI should also block this path; defensive return keeps us from
+            // spawning into a meaningless cwd.
+            newTaskState = .closed
+            showAddProject = true
+            return
+        }
         newTaskState = .dispatching
         let req = CreateTaskRequest(
             name: name,
@@ -430,8 +524,14 @@ final class AppStore: ObservableObject {
     }
 
     func startSubprocess(for task: LivingTask) {
+        guard let project = currentProject else {
+            lines[task.id, default: []].append(
+                TerminalLine(kind: .error,
+                             text: "No project selected. Add a project first (sidebar header → Add Project)."))
+            return
+        }
         do {
-            let wt = try worktreeManager.provision(taskId: task.id, orgId: task.orgId, slug: task.slug)
+            let wt = try worktreeManager.provision(taskId: task.id, project: project, slug: task.slug)
             queue.enqueue(LivingEvent(taskId: task.id, kind: .worktreeSpawn, payload: ["path": AnyCodable(wt.path)]))
             let sp = AgentSubprocess(taskId: task.id, runtime: task.runtime)
             let cancellable = sp.lines.sink { [weak self] line in

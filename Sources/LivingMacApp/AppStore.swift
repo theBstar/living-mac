@@ -12,7 +12,7 @@ final class AppStore: ObservableObject {
     @Published var tasks: [LivingTask] = []
     @Published var selectedTaskId: String?
     @Published var rightPaneCollapsed: Bool = false
-    @Published var rightPaneTab: RightPaneTab = .terminal
+    @Published var rightPaneTab: RightPaneTab = .events
     @Published var newTaskState: NewTaskState = .closed
     @Published var lines: [String: [TerminalLine]] = [:]
     @Published var filter: String = ""
@@ -40,6 +40,16 @@ final class AppStore: ObservableObject {
     @Published private(set) var projects: [Project] = []
     @Published private(set) var currentProjectId: String?
     @Published var showAddProject: Bool = false
+
+    /// Per-task terminal sessions. The first entry is always the `.agent`
+    /// session (the spawned runtime); subsequent entries are user-opened
+    /// `.shell` sessions. Closing a tab removes its session. Sessions are
+    /// not persisted across app launches — tmux integration is v0+1.
+    @Published var terminalSessions: [String: [TerminalSession]] = [:]
+    @Published var activeSessionId: [String: String] = [:]
+    /// cwd for each task, captured when the agent subprocess starts. Used as
+    /// the working directory for `+` shell sessions opened later.
+    var taskCwds: [String: URL] = [:]
 
     static let apiBaseUserDefaultsKey = "livingApiBase"
     static let onboardingDismissedKey = "livingHasOnboarded"
@@ -136,8 +146,11 @@ final class AppStore: ObservableObject {
         }
     }
 
+    /// Right-pane "view" tabs, after the terminal sessions zone. Lane B
+    /// dropped the `.terminal` case (terminals are their own dynamic zone)
+    /// and added `.events` as the placeholder Lane C will fill.
     enum RightPaneTab: String, CaseIterable, Identifiable {
-        case terminal, context, files, diff
+        case context, files, diff, events
         var id: String { rawValue }
         var label: String { rawValue.capitalized }
     }
@@ -533,6 +546,8 @@ final class AppStore: ObservableObject {
         do {
             let wt = try worktreeManager.provision(taskId: task.id, project: project, slug: task.slug)
             queue.enqueue(LivingEvent(taskId: task.id, kind: .worktreeSpawn, payload: ["path": AnyCodable(wt.path)]))
+            let cwdURL = URL(fileURLWithPath: wt.path)
+            taskCwds[task.id] = cwdURL
             let sp = AgentSubprocess(taskId: task.id, runtime: task.runtime)
             let cancellable = sp.lines.sink { [weak self] line in
                 Task { @MainActor in
@@ -559,6 +574,17 @@ final class AppStore: ObservableObject {
                 executablePath: resolved
             )
             queue.enqueue(LivingEvent(taskId: task.id, kind: .sessionStart))
+            // Bind the agent's PTY to a TerminalSession the WorktreePane
+            // renders. PTY handles spawn synchronously inside `sp.start`,
+            // so `sp.pty` is set by the time we get here.
+            if let pty = sp.pty {
+                let session = TerminalSession(kind: .agent, label: "agent",
+                                              pty: pty, cwd: cwdURL)
+                terminalSessions[task.id, default: []].append(session)
+                if activeSessionId[task.id] == nil {
+                    activeSessionId[task.id] = session.id
+                }
+            }
             Task { await queue.flush() }
         } catch {
             lines[task.id, default: []].append(TerminalLine(kind: .error, text: "failed to spawn: \(error)"))
@@ -596,5 +622,74 @@ final class AppStore: ObservableObject {
         if filter.isEmpty { return tasks }
         let f = filter.lowercased()
         return tasks.filter { $0.name.lowercased().contains(f) || $0.id.lowercased().contains(f) }
+    }
+
+    // MARK: - Terminal sessions
+
+    /// Open a new interactive shell session inside the task's worktree cwd.
+    /// Spawns `$SHELL -i -l` (default `/bin/zsh`) with the minimum env
+    /// needed for a usable prompt.
+    @discardableResult
+    func openShellSession(taskId: String) -> TerminalSession? {
+        #if canImport(AppKit)
+        guard let cwd = taskCwds[taskId] else { return nil }
+        let shell = ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh"
+        let env = AppStore.shellEnv()
+        let pty = PTYProcess(id: UUID().uuidString)
+        pty.start(executable: shell, args: ["-i", "-l"], cwd: cwd, env: env)
+        let count = (terminalSessions[taskId]?.filter { $0.kind == .shell }.count ?? 0) + 1
+        let session = TerminalSession(kind: .shell, label: "shell \(count)",
+                                      pty: pty, cwd: cwd)
+        terminalSessions[taskId, default: []].append(session)
+        activeSessionId[taskId] = session.id
+        return session
+        #else
+        return nil
+        #endif
+    }
+
+    /// Close (and terminate) a shell session. Agent sessions are left in
+    /// place — closing them = killing the task, which is a different action.
+    func closeSession(taskId: String, sessionId: String) {
+        guard var list = terminalSessions[taskId] else { return }
+        guard let idx = list.firstIndex(where: { $0.id == sessionId }) else { return }
+        let session = list[idx]
+        if session.kind == .agent { return }  // protected
+        #if canImport(AppKit)
+        session.pty.terminate()
+        #endif
+        list.remove(at: idx)
+        terminalSessions[taskId] = list
+        if activeSessionId[taskId] == sessionId {
+            activeSessionId[taskId] = list.first?.id
+        }
+    }
+
+    func setActiveSession(taskId: String, sessionId: String) {
+        activeSessionId[taskId] = sessionId
+    }
+
+    func teardownSessions(taskId: String) {
+        #if canImport(AppKit)
+        for session in terminalSessions[taskId] ?? [] {
+            session.pty.terminate()
+        }
+        #endif
+        terminalSessions[taskId] = nil
+        activeSessionId[taskId] = nil
+        taskCwds[taskId] = nil
+    }
+
+    private static func shellEnv() -> [String: String] {
+        let parent = ProcessInfo.processInfo.environment
+        var env: [String: String] = [
+            "TERM": "xterm-256color",
+            "LANG": parent["LANG"] ?? "en_US.UTF-8",
+            "PATH": parent["PATH"] ?? "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin",
+        ]
+        for k in ["HOME", "USER", "LOGNAME", "SHELL"] {
+            if let v = parent[k] { env[k] = v }
+        }
+        return env
     }
 }

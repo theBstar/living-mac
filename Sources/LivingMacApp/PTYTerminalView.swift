@@ -72,7 +72,13 @@ struct PTYTerminalView: NSViewRepresentable {
         }
 
         func sizeChanged(source: SwiftTerm.TerminalView, newCols: Int, newRows: Int) {
-            pty.resize(cols: UInt16(newCols), rows: UInt16(newRows))
+            // SwiftTerm calls this during early layout with values that can be
+            // <= 0 or > UInt16.max. UInt16(_:) traps on either, so clamp.
+            // Skip zero-sized resizes — they happen during view teardown and
+            // we don't want to push a 0x0 winsize at the PTY anyway.
+            let cols = max(1, min(newCols, Int(UInt16.max)))
+            let rows = max(1, min(newRows, Int(UInt16.max)))
+            pty.resize(cols: UInt16(cols), rows: UInt16(rows))
         }
 
         func scrolled(source: SwiftTerm.TerminalView, position: Double) {

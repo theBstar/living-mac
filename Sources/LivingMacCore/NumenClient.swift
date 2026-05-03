@@ -168,6 +168,91 @@ public final class NumenClient {
         try await postEmpty("/api/orgs/\(orgId)/wiki/generate")
     }
 
+    // MARK: - Ship / merge tracking
+
+    public func recordBranchPushed(taskId: String, branchName: String, commitSha: String) async throws {
+        struct Body: Codable {
+            let branch_name: String
+            let commit_sha: String
+        }
+        let _: EmptyResponse = try await post(
+            "/api/living/tasks/\(taskId)/branch-pushed",
+            body: Body(branch_name: branchName, commit_sha: commitSha)
+        )
+    }
+
+    public func upsertPullRequest(
+        taskId: String,
+        branchName: String,
+        baseBranch: String,
+        provider: LivingPrProvider,
+        prNumber: Int?,
+        prUrl: String?,
+        commitHeadSha: String?,
+        draft: Bool
+    ) async throws -> LivingPullRequest {
+        struct Body: Codable {
+            let branch_name: String
+            let base_branch: String
+            let provider: String
+            let pr_number: Int?
+            let pr_url: String?
+            let commit_head_sha: String?
+            let draft: Bool
+        }
+        return try await post(
+            "/api/living/tasks/\(taskId)/pull-request",
+            body: Body(
+                branch_name: branchName,
+                base_branch: baseBranch,
+                provider: provider.rawValue,
+                pr_number: prNumber,
+                pr_url: prUrl,
+                commit_head_sha: commitHeadSha,
+                draft: draft
+            )
+        )
+    }
+
+    public func updatePullRequest(
+        taskId: String,
+        prState: LivingPrState? = nil,
+        mergeStateStatus: LivingMergeStateStatus? = nil,
+        commitHeadSha: String? = nil
+    ) async throws -> LivingPullRequest {
+        struct Body: Codable {
+            let pr_state: String?
+            let merge_state_status: String?
+            let commit_head_sha: String?
+        }
+        return try await patch(
+            "/api/living/tasks/\(taskId)/pull-request",
+            body: Body(
+                pr_state: prState?.rawValue,
+                merge_state_status: mergeStateStatus?.rawValue,
+                commit_head_sha: commitHeadSha
+            )
+        )
+    }
+
+    public func recordMerge(
+        taskId: String,
+        strategy: LivingMergeStrategy,
+        mergedCommitSha: String
+    ) async throws -> LivingPullRequest {
+        struct Body: Codable {
+            let merge_strategy: String
+            let merged_commit_sha: String
+        }
+        return try await post(
+            "/api/living/tasks/\(taskId)/merge",
+            body: Body(
+                merge_strategy: strategy.rawValue,
+                merged_commit_sha: mergedCommitSha
+            )
+        )
+    }
+
     // MARK: - HTTP helpers
 
     private struct EmptyResponse: Codable {}

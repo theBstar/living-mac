@@ -291,3 +291,106 @@ public func slugify(_ s: String, max: Int = 40) -> String {
     }
     return out.isEmpty ? "task" : out
 }
+
+// ── Ship / merge tracking ────────────────────────────────────────────
+
+public enum LivingPrProvider: String, Codable, Sendable {
+    case github
+    case local
+}
+
+public enum LivingPrState: String, Codable, Sendable {
+    case none
+    case draft
+    case open
+    case merged
+    case closed
+}
+
+public enum LivingMergeStateStatus: String, Codable, Sendable {
+    case unknown
+    case clean
+    case dirty
+    case behind
+    case blocked
+    case hasHooks = "has_hooks"
+}
+
+public enum LivingMergeStrategy: String, Codable, Sendable {
+    case merge
+    case squash
+    case rebase
+}
+
+/// Mirror of the backend living_pull_requests row. The Mac app gets one of
+/// these back from each `/api/living/tasks/{id}/pull-request` and `/merge`
+/// call; the AppStore caches it on the corresponding LivingTask.
+public struct LivingPullRequest: Codable, Equatable, Identifiable, Sendable {
+    public let id: String
+    public let taskId: String
+    public let orgId: String
+    public let branchName: String
+    public let baseBranch: String
+    public let commitHeadSha: String?
+    public let provider: LivingPrProvider
+    public let prNumber: Int?
+    public let prUrl: String?
+    public let prState: LivingPrState
+    public let mergeStateStatus: LivingMergeStateStatus
+    public let mergeStrategy: LivingMergeStrategy?
+    public let createdAt: Date
+    public let updatedAt: Date
+    public let mergedAt: Date?
+
+    public init(
+        id: String,
+        taskId: String,
+        orgId: String,
+        branchName: String,
+        baseBranch: String,
+        commitHeadSha: String?,
+        provider: LivingPrProvider,
+        prNumber: Int?,
+        prUrl: String?,
+        prState: LivingPrState,
+        mergeStateStatus: LivingMergeStateStatus,
+        mergeStrategy: LivingMergeStrategy?,
+        createdAt: Date,
+        updatedAt: Date,
+        mergedAt: Date?
+    ) {
+        self.id = id
+        self.taskId = taskId
+        self.orgId = orgId
+        self.branchName = branchName
+        self.baseBranch = baseBranch
+        self.commitHeadSha = commitHeadSha
+        self.provider = provider
+        self.prNumber = prNumber
+        self.prUrl = prUrl
+        self.prState = prState
+        self.mergeStateStatus = mergeStateStatus
+        self.mergeStrategy = mergeStrategy
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
+        self.mergedAt = mergedAt
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case taskId = "task_id"
+        case orgId = "org_id"
+        case branchName = "branch_name"
+        case baseBranch = "base_branch"
+        case commitHeadSha = "commit_head_sha"
+        case provider
+        case prNumber = "pr_number"
+        case prUrl = "pr_url"
+        case prState = "pr_state"
+        case mergeStateStatus = "merge_state_status"
+        case mergeStrategy = "merge_strategy"
+        case createdAt = "created_at"
+        case updatedAt = "updated_at"
+        case mergedAt = "merged_at"
+    }
+}

@@ -118,6 +118,7 @@ struct WorktreePane: View {
                 case .diff:    TaskDiffTab(taskId: id)
                 case .events:  TaskEventLogTab(taskId: id)
                 case .context: contextPlaceholder()
+                case .ship:    TaskShipTab(taskId: id)
                 }
             }
         } else {

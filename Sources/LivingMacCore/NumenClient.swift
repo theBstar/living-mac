@@ -128,6 +128,13 @@ public final class NumenClient {
         let _: EmptyResponse = try await post("/api/living/tasks/\(taskId)/events", body: event)
     }
 
+    /// Fetches all backend-stored events for a task. Returned in chronological
+    /// order. Used by the per-task event log tab.
+    public func taskEvents(taskId: String) async throws -> [LivingEvent] {
+        try await get("/api/living/tasks/\(taskId)/events")
+    }
+
+
     /// Fetch a context preview before dispatch. Mirrors the MCP `get_context`
     /// shape exposed via REST.
     public func getContextPreview(task: String, maxTokens: Int = 4000) async throws -> ContextPreview {

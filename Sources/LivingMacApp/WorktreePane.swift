@@ -1,9 +1,11 @@
-// Right-pane worktree view: split tab bar (terminal sessions on the left,
-// view tabs on the right) + intervention input footer when the agent
-// session is active.
+// Right-pane worktree view: task-detail header, split tab bar (terminal
+// sessions on the left, view tabs on the right), tab content, and the
+// intervention input footer when the agent session is active.
 //
-// Lane B: terminals are now real PTYs (SwiftTerm). The "+" button opens a
-// new `$SHELL -i -l` session inside the same worktree cwd.
+// Lane B: terminals are real PTYs (SwiftTerm). The "+" button opens a new
+// `$SHELL -i -l` session inside the same worktree cwd.
+// Lane C: TaskDetailHeader + Files / Diff / Events tabs replace the
+// "coming soon" placeholders.
 
 import SwiftUI
 import LivingMacCore
@@ -13,6 +15,10 @@ struct WorktreePane: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            if let task = selectedTask {
+                TaskDetailHeader(task: task)
+                Divider().background(Theme.border)
+            }
             tabBar
             Divider().background(Theme.border)
             content
@@ -21,6 +27,11 @@ struct WorktreePane: View {
                 InterventionInput()
             }
         }
+    }
+
+    private var selectedTask: LivingTask? {
+        guard let id = store.selectedTaskId else { return nil }
+        return store.tasks.first { $0.id == id }
     }
 
     private var sessions: [TerminalSession] {
@@ -57,7 +68,7 @@ struct WorktreePane: View {
 
             Spacer(minLength: 12)
 
-            // View tabs zone (static — Lane C will fill them in).
+            // View tabs zone (static).
             ForEach(AppStore.RightPaneTab.allCases) { tab in
                 Button(action: {
                     store.rightPaneTab = tab
@@ -97,28 +108,43 @@ struct WorktreePane: View {
 
     @ViewBuilder
     private var content: some View {
-        if store.selectedTaskId == nil {
-            placeholder("no task selected")
-        } else if let session = activeSession {
-            PTYTerminalView(pty: session.pty)
-                .background(Theme.bg)
+        if let id = store.selectedTaskId {
+            if let session = activeSession {
+                PTYTerminalView(pty: session.pty)
+                    .background(Theme.bg)
+            } else {
+                switch store.rightPaneTab {
+                case .files:   TaskFilesTab(taskId: id)
+                case .diff:    TaskDiffTab(taskId: id)
+                case .events:  TaskEventLogTab(taskId: id)
+                case .context: contextPlaceholder()
+                }
+            }
         } else {
-            // Lane C will replace these placeholders with real Files / Diff
-            // / Events views.
-            placeholder(store.rightPaneTab.label)
+            placeholder("no task selected")
         }
+    }
+
+    private func contextPlaceholder() -> some View {
+        VStack(spacing: 8) {
+            Spacer()
+            Image(systemName: "doc.text.magnifyingglass")
+                .font(.system(size: 28)).foregroundColor(Theme.textDim)
+            Text("Context fetched by the agent will land here")
+                .font(Theme.monoSm).foregroundColor(Theme.textDim)
+            Text("wired in a follow-up")
+                .font(Theme.monoSm).foregroundColor(Theme.mint)
+                .padding(.horizontal, 8).padding(.vertical, 3)
+                .background(Theme.mint.opacity(0.12)).cornerRadius(3)
+            Spacer()
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private func placeholder(_ s: String) -> some View {
         VStack {
             Spacer()
             Text(s).foregroundColor(Theme.textDim).font(Theme.monoSm)
-            Text("coming soon")
-                .font(Theme.monoSm)
-                .foregroundColor(Theme.mint)
-                .padding(.horizontal, 8).padding(.vertical, 3)
-                .background(Theme.mint.opacity(0.12))
-                .cornerRadius(3)
             Spacer()
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)

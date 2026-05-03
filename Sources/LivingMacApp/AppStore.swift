@@ -50,6 +50,9 @@ final class AppStore: ObservableObject {
     /// cwd for each task, captured when the agent subprocess starts. Used as
     /// the working directory for `+` shell sessions opened later.
     var taskCwds: [String: URL] = [:]
+    /// Worktree provisioning record per task — surfaces branch + repoRoot
+    /// to the task-detail tabs (header, diff base, files).
+    @Published var taskWorktrees: [String: Worktree] = [:]
 
     static let apiBaseUserDefaultsKey = "livingApiBase"
     static let onboardingDismissedKey = "livingHasOnboarded"
@@ -548,6 +551,7 @@ final class AppStore: ObservableObject {
             queue.enqueue(LivingEvent(taskId: task.id, kind: .worktreeSpawn, payload: ["path": AnyCodable(wt.path)]))
             let cwdURL = URL(fileURLWithPath: wt.path)
             taskCwds[task.id] = cwdURL
+            taskWorktrees[task.id] = wt
             let sp = AgentSubprocess(taskId: task.id, runtime: task.runtime)
             let cancellable = sp.lines.sink { [weak self] line in
                 Task { @MainActor in
@@ -616,6 +620,18 @@ final class AppStore: ObservableObject {
     func openOnboarding() {
         runtimes = RuntimeDetector.detectAll()
         showOnboarding = true
+    }
+
+
+    /// Fetches structured backend events for a task (`/api/living/tasks/{id}/events`).
+    /// Returns an empty array if the call fails — the local `lines` sidecar is
+    /// the primary surface; remote events are nice-to-have.
+    func fetchTaskEvents(taskId: String) async throws -> [LivingEvent] {
+        do {
+            return try await numen.taskEvents(taskId: taskId)
+        } catch {
+            return []
+        }
     }
 
     var visibleTasks: [LivingTask] {

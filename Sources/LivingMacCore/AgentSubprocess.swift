@@ -46,15 +46,6 @@ public protocol AgentHandle: AnyObject {
     var isRunning: Bool { get }
 }
 
-/// Default extension: handles that don't speak PTY return `nil`. The visible
-/// terminal view checks this; if `nil`, it falls back to plain text rendering
-/// of the `lines` sidecar.
-public extension AgentHandle {
-    #if canImport(AppKit)
-    var pty: PTYProcess? { (self as? PTYAgentHandle)?.pty }
-    #endif
-}
-
 /// Real launcher backed by Foundation.Process + Pipe. Kept for tests and as a
 /// non-PTY fallback (useful in headless CI where forkpty would behave oddly).
 public final class SystemAgentRuntimeLauncher: AgentRuntimeLauncher {
@@ -251,6 +242,11 @@ public final class AgentSubprocess: @unchecked Sendable {
     #if canImport(AppKit)
     /// Underlying PTY for the visible terminal view to subscribe to. `nil` when
     /// the launcher is non-PTY (e.g. test fakes, SystemAgentRuntimeLauncher).
-    public var pty: PTYProcess? { handle?.pty }
+    ///
+    /// IMPORTANT: cast directly to PTYAgentHandle so we hit the stored property,
+    /// NOT a protocol extension that returns the same `PTYProcess?` type and
+    /// would shadow + recurse infinitely (caused a SIGSEGV stack overflow on
+    /// first task dispatch in 0.1.0).
+    public var pty: PTYProcess? { (handle as? PTYAgentHandle)?.pty }
     #endif
 }

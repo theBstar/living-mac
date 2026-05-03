@@ -24,25 +24,37 @@ struct OrchestratorView: View {
     var body: some View {
         HStack(spacing: 0) {
             SidebarView()
-                .frame(width: 240)
+                .frame(width: store.sidebarWidth)
                 .background(Theme.panel)
 
-            Divider().background(Theme.border)
+            ResizableDivider(
+                width: Binding(
+                    get: { store.sidebarWidth },
+                    set: { store.setSidebarWidth($0) }
+                ),
+                min: 180, max: 420, side: .leadingPane
+            )
 
             MiddlePane()
                 .frame(maxWidth: .infinity)
                 .background(Theme.bg)
 
-            Divider().background(Theme.border)
-
             if store.rightPaneCollapsed {
+                Divider().background(Theme.border)
                 CollapsedWorktreeStrip()
                     .frame(width: 32)
                     .background(Theme.panel)
                     .transition(.move(edge: .trailing))
             } else {
+                ResizableDivider(
+                    width: Binding(
+                        get: { store.rightPaneWidth },
+                        set: { store.setRightPaneWidth($0) }
+                    ),
+                    min: 320, max: 900, side: .trailingPane
+                )
                 WorktreePane()
-                    .frame(width: 520)
+                    .frame(width: store.rightPaneWidth)
                     .background(Theme.panel)
                     .transition(.move(edge: .trailing))
             }

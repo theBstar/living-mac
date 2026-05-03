@@ -18,6 +18,28 @@ final class AppStore: ObservableObject {
     @Published var filter: String = ""
     @Published var focusFilterRequest: UUID = UUID()
     @Published var loginPrompt: Bool = false
+    @Published private(set) var apiBase: String
+
+    static let apiBaseUserDefaultsKey = "livingApiBase"
+    static let apiBaseDefault = "https://numen.team"
+    static let apiBaseLocalhost = "http://localhost:8001"
+
+    /// Resolution order, most-specific first:
+    /// 1. UserDefaults (set via Settings UI, persists across launches)
+    /// 2. ``LIVING_API_BASE`` env var (legacy ``swift run`` path; not
+    ///    inherited by .app bundles launched via ``open``)
+    /// 3. Production default
+    static func resolveInitialApiBase() -> String {
+        if let stored = UserDefaults.standard.string(forKey: apiBaseUserDefaultsKey),
+           !stored.isEmpty {
+            return stored
+        }
+        if let env = ProcessInfo.processInfo.environment["LIVING_API_BASE"],
+           !env.isEmpty {
+            return env
+        }
+        return apiBaseDefault
+    }
 
     enum RightPaneTab: String, CaseIterable, Identifiable {
         case terminal, context, files, diff
@@ -33,8 +55,9 @@ final class AppStore: ObservableObject {
     }
 
     private let keychain: KeychainAuth
-    private let numen: NumenClient
-    private let queue: EventQueue
+    private var numen: NumenClient
+    private var queue: EventQueue
+    private let livingDir: URL
     private let worktreeManager: WorktreeManager
     private var subprocesses: [String: AgentSubprocess] = [:]
     private var subscriptions: [String: AnyCancellable] = [:]
@@ -47,13 +70,17 @@ final class AppStore: ObservableObject {
         backend = InMemoryKeychainBackend()
         #endif
         self.keychain = KeychainAuth(backend: backend)
+
+        let initial = AppStore.resolveInitialApiBase()
+        self.apiBase = initial
         self.numen = NumenClient(
-            baseURL: URL(string: ProcessInfo.processInfo.environment["LIVING_API_BASE"] ?? "https://numen.team")!,
+            baseURL: URL(string: initial) ?? URL(string: AppStore.apiBaseDefault)!,
             tokenProvider: keychain
         )
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
         let livingDir = support.appendingPathComponent("Living", isDirectory: true)
         try? FileManager.default.createDirectory(at: livingDir, withIntermediateDirectories: true)
+        self.livingDir = livingDir
         self.queue = EventQueue(storeURL: livingDir.appendingPathComponent("events.jsonl"), sink: numen)
 
         let home = FileManager.default.homeDirectoryForCurrentUser
@@ -69,6 +96,27 @@ final class AppStore: ObservableObject {
         if keychain.getToken() == nil {
             loginPrompt = true
         }
+    }
+
+    /// Switch the API target. Persists to UserDefaults, rebuilds NumenClient
+    /// and EventQueue (the queue's on-disk JSONL state survives), and refreshes
+    /// task list against the new endpoint. Already-running agent subprocesses
+    /// keep their original MCP URL — they were spawned with it baked into env,
+    /// and yanking the rug mid-run is worse than letting them finish on the
+    /// old endpoint.
+    func setApiBase(_ raw: String) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: trimmed),
+              let scheme = url.scheme?.lowercased(),
+              (scheme == "http" || scheme == "https"),
+              url.host != nil else {
+            return
+        }
+        UserDefaults.standard.set(trimmed, forKey: AppStore.apiBaseUserDefaultsKey)
+        apiBase = trimmed
+        numen = NumenClient(baseURL: url, tokenProvider: keychain)
+        queue = EventQueue(storeURL: livingDir.appendingPathComponent("events.jsonl"), sink: numen)
+        Task { await refreshTasks() }
     }
 
     func handleURL(_ url: URL) {
@@ -102,7 +150,6 @@ final class AppStore: ObservableObject {
             let included = Set(preview.docs.map { $0.id })
             newTaskState = .previewing(preview: preview, runtime: runtime, included: included)
         } catch {
-            // Fall back to dispatching without preview.
             await dispatch(name: text, runtime: runtime, includedDocIds: nil)
         }
     }
@@ -121,7 +168,6 @@ final class AppStore: ObservableObject {
             selectedTaskId = task.id
             startSubprocess(for: task)
         } catch {
-            // Best-effort local-only fallback for offline dev.
             let local = LivingTask(
                 id: UUID().uuidString,
                 name: name,

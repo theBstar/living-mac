@@ -31,5 +31,12 @@ struct LivingMacApp: App {
                     .keyboardShortcut("/", modifiers: [])
             }
         }
+
+        // Cmd+, settings sheet — switch API base between cloud and localhost
+        // without rebuilding the .app bundle.
+        Settings {
+            SettingsView()
+                .environmentObject(store)
+        }
     }
 }

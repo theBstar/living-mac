@@ -33,8 +33,14 @@ struct OrchestratorView: View {
                 .frame(maxWidth: .infinity)
                 .background(Theme.bg)
 
-            if !store.rightPaneCollapsed {
-                Divider().background(Theme.border)
+            Divider().background(Theme.border)
+
+            if store.rightPaneCollapsed {
+                CollapsedWorktreeStrip()
+                    .frame(width: 32)
+                    .background(Theme.panel)
+                    .transition(.move(edge: .trailing))
+            } else {
                 WorktreePane()
                     .frame(width: 520)
                     .background(Theme.panel)
@@ -46,6 +52,32 @@ struct OrchestratorView: View {
         .font(Theme.mono)
         .sheet(isPresented: $store.loginPrompt) { LoginPromptView() }
         .animation(.easeInOut(duration: 0.18), value: store.rightPaneCollapsed)
+    }
+}
+
+/// Thin strip shown on the right edge when the worktree pane is collapsed.
+/// Click anywhere on the strip to expand. ⌘\ also still toggles.
+struct CollapsedWorktreeStrip: View {
+    @EnvironmentObject var store: AppStore
+    @State private var hovering: Bool = false
+
+    var body: some View {
+        Button(action: { store.rightPaneCollapsed = false }) {
+            VStack(spacing: 8) {
+                Spacer()
+                Text("⟨ worktree")
+                    .font(Theme.monoSm)
+                    .foregroundColor(hovering ? Theme.mint : Theme.textDim)
+                    .rotationEffect(.degrees(-90))
+                    .fixedSize()
+                Spacer()
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+        .help("Expand worktree pane (⌘\\)")
     }
 }
 

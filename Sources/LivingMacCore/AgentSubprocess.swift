@@ -1,11 +1,17 @@
-// AgentSubprocess: wraps a Foundation Process running the user's locally-
-// installed agent CLI inside a worktree. Exposes a Combine publisher for
-// stdout/stderr lines and a stdin write API for intervention input.
+// AgentSubprocess: wraps the user's locally-installed agent CLI inside a
+// worktree. Exposes a Combine publisher of structured `TerminalLine` events
+// (info on start, system on exit, error on failure, mcp parsed from OSC
+// sequences) and a stdin write API for intervention input.
 //
-// The spike uses pipes rather than a real pty. Pipes preserve the FULL
-// coverage requirement (we capture every byte) and avoid pulling in a node-pty
-// equivalent. If the agent CLI insists on a TTY for color etc, we can swap to
-// a pseudo-tty in v0+1 without changing the public API of this type.
+// Two launcher implementations exist:
+//   - `PTYAgentRuntimeLauncher` (default in production): real pseudo-terminal
+//     via SwiftTerm.LocalProcess. Output renders via PTYTerminalView; the
+//     `lines` subject carries only structured events.
+//   - `SystemAgentRuntimeLauncher` (test/back-compat): Foundation Process +
+//     Pipe. Output forwarded as `.stdout`/`.stderr` TerminalLines.
+//
+// The original spike used pipes only. This module preserved the launcher
+// protocol so existing tests keep working unmodified after Lane B's swap.
 
 import Foundation
 import Combine
@@ -40,7 +46,17 @@ public protocol AgentHandle: AnyObject {
     var isRunning: Bool { get }
 }
 
-/// Real launcher backed by Foundation.Process.
+/// Default extension: handles that don't speak PTY return `nil`. The visible
+/// terminal view checks this; if `nil`, it falls back to plain text rendering
+/// of the `lines` sidecar.
+public extension AgentHandle {
+    #if canImport(AppKit)
+    var pty: PTYProcess? { (self as? PTYAgentHandle)?.pty }
+    #endif
+}
+
+/// Real launcher backed by Foundation.Process + Pipe. Kept for tests and as a
+/// non-PTY fallback (useful in headless CI where forkpty would behave oddly).
 public final class SystemAgentRuntimeLauncher: AgentRuntimeLauncher {
     public init() {}
 
@@ -159,7 +175,9 @@ public final class SystemAgentHandle: AgentHandle {
 }
 
 /// AgentSubprocess is the high-level wrapper UIs interact with. Holds an
-/// AgentHandle, publishes stdout/stderr lines, and tracks status transitions.
+/// AgentHandle, publishes structured event lines, and tracks status
+/// transitions. When the launcher is PTY-backed, `pty` exposes the underlying
+/// PTYProcess so the visible terminal view can render its byte stream.
 public final class AgentSubprocess: @unchecked Sendable {
     public let taskId: String
     public let runtime: AgentRuntime
@@ -173,10 +191,18 @@ public final class AgentSubprocess: @unchecked Sendable {
     private let launcher: AgentRuntimeLauncher
     private var handle: AgentHandle?
 
-    public init(taskId: String, runtime: AgentRuntime, launcher: AgentRuntimeLauncher = SystemAgentRuntimeLauncher()) {
+    public init(taskId: String, runtime: AgentRuntime, launcher: AgentRuntimeLauncher? = nil) {
         self.taskId = taskId
         self.runtime = runtime
-        self.launcher = launcher
+        self.launcher = launcher ?? AgentSubprocess.defaultLauncher()
+    }
+
+    private static func defaultLauncher() -> AgentRuntimeLauncher {
+        #if canImport(AppKit)
+        return PTYAgentRuntimeLauncher()
+        #else
+        return SystemAgentRuntimeLauncher()
+        #endif
     }
 
     /// Spawns the agent. Args are passed through unchanged. If
@@ -186,6 +212,9 @@ public final class AgentSubprocess: @unchecked Sendable {
     public func start(cwd: String, args: [String], extraEnv: [String: String] = [:], executablePath: String? = nil) throws {
         var env = ProcessInfo.processInfo.environment
         for (k, v) in extraEnv { env[k] = v }
+        // Agent CLIs that emit ANSI need TERM set; the GUI app's env doesn't
+        // include one. The PTY launcher cares; the System launcher tolerates.
+        if env["TERM"] == nil { env["TERM"] = "xterm-256color" }
 
         let onLine: (TerminalLine) -> Void = { [weak self] line in
             self?.lines.send(line)
@@ -218,4 +247,10 @@ public final class AgentSubprocess: @unchecked Sendable {
     }
 
     public var pid: Int32? { handle?.pid }
+
+    #if canImport(AppKit)
+    /// Underlying PTY for the visible terminal view to subscribe to. `nil` when
+    /// the launcher is non-PTY (e.g. test fakes, SystemAgentRuntimeLauncher).
+    public var pty: PTYProcess? { handle?.pty }
+    #endif
 }

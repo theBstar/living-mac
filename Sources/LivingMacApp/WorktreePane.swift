@@ -1,5 +1,9 @@
-// Right-pane worktree view: tabs (terminal / context / files / diff) + footer
-// intervention input.
+// Right-pane worktree view: split tab bar (terminal sessions on the left,
+// view tabs on the right) + intervention input footer when the agent
+// session is active.
+//
+// Lane B: terminals are now real PTYs (SwiftTerm). The "+" button opens a
+// new `$SHELL -i -l` session inside the same worktree cwd.
 
 import SwiftUI
 import LivingMacCore
@@ -9,28 +13,69 @@ struct WorktreePane: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            header
+            tabBar
             Divider().background(Theme.border)
             content
-            Divider().background(Theme.border)
-            footer
+            if showInterventionFooter {
+                Divider().background(Theme.border)
+                InterventionInput()
+            }
         }
     }
 
+    private var sessions: [TerminalSession] {
+        guard let id = store.selectedTaskId else { return [] }
+        return store.terminalSessions[id] ?? []
+    }
+
+    private var activeSession: TerminalSession? {
+        guard let id = store.selectedTaskId,
+              let sid = store.activeSessionId[id] else { return nil }
+        return sessions.first { $0.id == sid }
+    }
+
+    private var showInterventionFooter: Bool {
+        activeSession?.kind == .agent
+    }
+
     @ViewBuilder
-    private var header: some View {
+    private var tabBar: some View {
         HStack(spacing: 0) {
+            // Terminal sessions zone (dynamic).
+            ForEach(sessions) { session in
+                SessionTabButton(session: session)
+            }
+            Button(action: openShell) {
+                Image(systemName: "plus")
+                    .font(Theme.monoSm)
+                    .padding(.horizontal, 10).padding(.vertical, 10)
+                    .foregroundColor(Theme.textDim)
+            }
+            .buttonStyle(.plain)
+            .help("New shell in this worktree")
+            .disabled(store.selectedTaskId == nil || (store.taskCwds[store.selectedTaskId ?? ""]) == nil)
+
+            Spacer(minLength: 12)
+
+            // View tabs zone (static — Lane C will fill them in).
             ForEach(AppStore.RightPaneTab.allCases) { tab in
-                Button(action: { store.rightPaneTab = tab }) {
+                Button(action: {
+                    store.rightPaneTab = tab
+                    if let id = store.selectedTaskId {
+                        // Selecting a view tab clears terminal-session focus
+                        // (renders the view content instead of a PTY).
+                        store.activeSessionId[id] = nil
+                    }
+                }) {
                     Text(tab.label)
                         .font(Theme.monoSm)
-                        .padding(.horizontal, 14).padding(.vertical, 10)
-                        .foregroundColor(store.rightPaneTab == tab ? Theme.mint : Theme.textDim)
-                        .background(store.rightPaneTab == tab ? Theme.panelAlt : Color.clear)
+                        .padding(.horizontal, 12).padding(.vertical, 10)
+                        .foregroundColor(isActiveView(tab) ? Theme.mint : Theme.textDim)
+                        .background(isActiveView(tab) ? Theme.panelAlt : Color.clear)
                 }
                 .buttonStyle(.plain)
             }
-            Spacer()
+
             Button(action: { store.rightPaneCollapsed = true }) {
                 Image(systemName: "sidebar.right")
                     .foregroundColor(Theme.textDim)
@@ -40,73 +85,89 @@ struct WorktreePane: View {
         }
     }
 
-    @ViewBuilder
-    private var content: some View {
-        if let id = store.selectedTaskId {
-            switch store.rightPaneTab {
-            case .terminal:
-                TerminalView(taskId: id)
-            case .context, .files, .diff:
-                placeholder(store.rightPaneTab.label)
-            }
-        } else {
-            placeholder("no task selected")
-        }
+    private func isActiveView(_ tab: AppStore.RightPaneTab) -> Bool {
+        guard activeSession == nil else { return false }
+        return store.rightPaneTab == tab
+    }
+
+    private func openShell() {
+        guard let id = store.selectedTaskId else { return }
+        _ = store.openShellSession(taskId: id)
     }
 
     @ViewBuilder
-    private var footer: some View {
-        InterventionInput()
+    private var content: some View {
+        if store.selectedTaskId == nil {
+            placeholder("no task selected")
+        } else if let session = activeSession {
+            PTYTerminalView(pty: session.pty)
+                .background(Theme.bg)
+        } else {
+            // Lane C will replace these placeholders with real Files / Diff
+            // / Events views.
+            placeholder(store.rightPaneTab.label)
+        }
     }
 
     private func placeholder(_ s: String) -> some View {
         VStack {
             Spacer()
             Text(s).foregroundColor(Theme.textDim).font(Theme.monoSm)
+            Text("coming soon")
+                .font(Theme.monoSm)
+                .foregroundColor(Theme.mint)
+                .padding(.horizontal, 8).padding(.vertical, 3)
+                .background(Theme.mint.opacity(0.12))
+                .cornerRadius(3)
             Spacer()
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
 
-struct TerminalView: View {
+private struct SessionTabButton: View {
     @EnvironmentObject var store: AppStore
-    let taskId: String
+    let session: TerminalSession
+    @State private var hovering: Bool = false
 
-    var lines: [TerminalLine] { store.lines[taskId] ?? [] }
-
-    var body: some View {
-        ScrollViewReader { proxy in
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 1) {
-                    ForEach(lines) { line in
-                        Text(line.text)
-                            .font(Theme.mono)
-                            .foregroundColor(color(for: line.kind))
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .id(line.id)
-                    }
-                }
-                .padding(8)
-            }
-            .onChange(of: lines.count) { _ in
-                if let last = lines.last {
-                    proxy.scrollTo(last.id, anchor: .bottom)
-                }
-            }
-        }
-        .background(Theme.bg)
+    private var isActive: Bool {
+        guard let id = store.selectedTaskId else { return false }
+        return store.activeSessionId[id] == session.id
     }
 
-    private func color(for kind: TerminalLineKind) -> Color {
-        switch kind {
-        case .stdout: return Theme.text
-        case .stderr, .error: return Theme.red
-        case .info: return Theme.blue
-        case .ok: return Theme.mint
-        case .mcp: return Theme.purple
-        case .system: return Theme.textDim
+    var body: some View {
+        HStack(spacing: 6) {
+            Image(systemName: session.kind == .agent ? "wand.and.stars" : "terminal")
+                .font(Theme.monoSm)
+                .foregroundColor(isActive ? Theme.mint : Theme.textDim)
+            Text(session.label)
+                .font(Theme.monoSm)
+                .foregroundColor(isActive ? Theme.mint : Theme.textDim)
+            if hovering && session.kind == .shell {
+                Button(action: closeSelf) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 9))
+                        .foregroundColor(Theme.textDim)
+                }
+                .buttonStyle(.plain)
+                .help("Close shell")
+            }
         }
+        .padding(.horizontal, 10).padding(.vertical, 10)
+        .background(isActive ? Theme.panelAlt : Color.clear)
+        .contentShape(Rectangle())
+        .onTapGesture { activate() }
+        .onHover { hovering = $0 }
+    }
+
+    private func activate() {
+        guard let id = store.selectedTaskId else { return }
+        store.setActiveSession(taskId: id, sessionId: session.id)
+    }
+
+    private func closeSelf() {
+        guard let id = store.selectedTaskId else { return }
+        store.closeSession(taskId: id, sessionId: session.id)
     }
 }
 

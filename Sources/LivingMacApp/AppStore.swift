@@ -385,20 +385,35 @@ final class AppStore: ObservableObject {
 
     /// Loads the user's orgs and pins currentOrgId to the first one. Mac app
     /// has no org-switcher yet — first org is "active org" for wiki calls.
-    func refreshOrgs() async {
+    /// Captures any error so PRD callers can surface it instead of falling
+    /// back to a generic "no org" message that the user cannot act on.
+    @discardableResult
+    func refreshOrgs() async -> String? {
         do {
             let list = try await numen.listOrgs()
             orgs = list
             if currentOrgId == nil { currentOrgId = list.first?.id }
+            return nil
+        } catch NumenClientError.missingToken {
+            return "Sign in to load your orgs."
+        } catch NumenClientError.unauthorized {
+            return "Sign in expired. Sign in again to load your orgs."
         } catch {
-            // soft-fail
+            return describe(error)
         }
     }
 
     func refreshWikiLanding() async {
-        if currentOrgId == nil { await refreshOrgs() }
+        var orgError: String?
+        if currentOrgId == nil {
+            orgError = await refreshOrgs()
+        }
         guard let org = currentOrgId else {
-            wikiLandingError = "No org found for current account."
+            // Surface the actual reason orgs could not be loaded so the user
+            // can act on it (sign in, switch env). Fallback message only fires
+            // when the call succeeded but the user belongs to no org.
+            wikiLandingError = orgError
+                ?? "This account is not a member of any org yet."
             return
         }
         wikiLandingLoading = true
@@ -411,6 +426,12 @@ final class AppStore: ObservableObject {
         } catch {
             wikiLandingError = describe(error)
         }
+    }
+
+    /// Re-open the SSO login sheet from places like the PRD error pane,
+    /// without forcing the user to quit/relaunch.
+    func showLoginPrompt() {
+        loginPrompt = true
     }
 
     func openFeature(slug: String) {

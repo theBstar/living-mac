@@ -50,13 +50,39 @@ final class AppStore: ObservableObject {
         return "mcp-api-key:\(host)\(port)"
     }
 
-    /// Build the SSO start URL for the currently-selected API base.
-    /// The backend redirects to ``living://auth/callback?token=...`` after
-    /// approval, which the URL scheme handler picks up and routes to
-    /// ``KeychainAuth.handleCallbackURL``.
+    /// Frontend base URL for the SSO flow. The backend\'s
+    /// ``/api/living/auth/mac`` endpoint requires an authenticated user, so
+    /// we route the browser through the Numen frontend page at
+    /// ``/auth/living-mac`` instead. That page is wrapped by ``AuthGuard``,
+    /// which handles login if needed, then calls the API and bridges to the
+    /// ``living://`` URL scheme.
+    ///
+    /// Resolution: explicit ``UserDefaults["livingFrontendBase"]`` override,
+    /// else swap the backend port (8001/8000) for the Vite host port (5173)
+    /// when on localhost, else assume frontend shares the API host (true for
+    /// the cloud deployment at numen.team).
+    static let frontendBaseUserDefaultsKey = "livingFrontendBase"
+
+    static func frontendBase(for apiBase: String) -> String {
+        if let stored = UserDefaults.standard.string(forKey: frontendBaseUserDefaultsKey),
+           !stored.isEmpty {
+            return stored
+        }
+        guard var components = URLComponents(string: apiBase) else { return apiBase }
+        if let port = components.port, port == 8001 || port == 8000 {
+            components.port = 5173
+            return components.string ?? apiBase
+        }
+        return apiBase
+    }
+
+    /// Browser URL the user opens to log in to the Mac app. Hits the Numen
+    /// frontend\'s ``/auth/living-mac`` page, which after authentication
+    /// redirects via the ``living://auth/callback?token=...`` scheme.
     static func loginURL(for apiBase: String) -> URL? {
-        let trimmed = apiBase.hasSuffix("/") ? String(apiBase.dropLast()) : apiBase
-        return URL(string: "\(trimmed)/api/living/auth/mac")
+        let fb = frontendBase(for: apiBase)
+        let trimmed = fb.hasSuffix("/") ? String(fb.dropLast()) : fb
+        return URL(string: "\(trimmed)/auth/living-mac")
     }
 
     enum RightPaneTab: String, CaseIterable, Identifiable {

@@ -217,7 +217,14 @@ struct LoginPromptView: View {
     @EnvironmentObject var store: AppStore
 
     private var loginURL: URL? { AppStore.loginURL(for: store.apiBase) }
-    private var hostLabel: String { URL(string: store.apiBase)?.host ?? store.apiBase }
+    private var hostLabel: String {
+        let fb = AppStore.frontendBase(for: store.apiBase)
+        guard let comps = URLComponents(string: fb), let host = comps.host else {
+            return fb
+        }
+        if let port = comps.port { return "\(host):\(port)" }
+        return host
+    }
 
     var body: some View {
         VStack(spacing: 16) {

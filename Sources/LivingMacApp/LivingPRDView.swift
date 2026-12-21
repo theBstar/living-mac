@@ -23,7 +23,7 @@ struct LivingPRDPane: View {
                 if store.wikiLandingLoading && store.wikiLanding == nil {
                     LoadingPlaceholder(text: "loading living prd…")
                 } else if let err = store.wikiLandingError, store.wikiLanding == nil {
-                    ErrorPlaceholder(text: err, retry: { Task { await store.refreshWikiLanding() } })
+                    WikiLandingErrorView(message: err)
                 } else if let slug = store.openFeatureSlug {
                     FeatureDetailView(slug: slug)
                 } else if let slug = store.openConceptSlug {
@@ -551,6 +551,57 @@ struct ErrorPlaceholder: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
+
+/// Landing-error pane with context-aware actions. Surfaces sign-in / settings
+/// shortcuts when the underlying problem is a missing or expired token,
+/// so the retry button is not the only escape hatch.
+struct WikiLandingErrorView: View {
+    @EnvironmentObject var store: AppStore
+    let message: String
+
+    private var needsSignIn: Bool {
+        let lower = message.lowercased()
+        return lower.contains("sign in") || lower.contains("unauthorized")
+    }
+
+    var body: some View {
+        VStack(spacing: 12) {
+            Spacer()
+            Text(message).font(Theme.mono).foregroundColor(Theme.red)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 24)
+            Text("Connected to: \(store.apiBase)")
+                .font(Theme.monoSm).foregroundColor(Theme.textDim)
+            HStack(spacing: 8) {
+                if needsSignIn {
+                    Button(action: { store.showLoginPrompt() }) {
+                        Text("sign in")
+                            .font(Theme.monoSm)
+                            .padding(.horizontal, 10).padding(.vertical, 6)
+                            .background(Theme.mint.opacity(0.18))
+                            .foregroundColor(Theme.mint)
+                            .cornerRadius(4)
+                    }
+                    .buttonStyle(.plain)
+                }
+                Button(action: { Task { await store.refreshWikiLanding() } }) {
+                    Text("retry")
+                        .font(Theme.monoSm)
+                        .padding(.horizontal, 10).padding(.vertical, 6)
+                        .background(Theme.panel)
+                        .foregroundColor(Theme.text)
+                        .cornerRadius(4)
+                }
+                .buttonStyle(.plain)
+            }
+            Text("Or open Settings (⌘,) to switch environment.")
+                .font(Theme.monoSm).foregroundColor(Theme.textDim)
+            Spacer()
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
 
 enum MarkdownAttributed {
     /// Best-effort markdown rendering. Falls back to plain text if parsing
